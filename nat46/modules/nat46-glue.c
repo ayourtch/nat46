@@ -49,8 +49,12 @@ nat46_instance_t *alloc_nat46_instance(int npairs, nat46_instance_t *old, int fr
 
 
 nat46_instance_t *get_nat46_instance(struct sk_buff *sk) {
-  nat46_instance_t *nat46 = netdev_nat46_instance(sk->dev);
+  nat46_instance_t *nat46;
+  /* Read the pointer and take the reference in the same ref_lock section.
+   * nat46_swap_instance() replaces the pointer under this lock, so the
+   * instance cannot be freed between the read and refcount++. */
   spin_lock_bh(&ref_lock);
+  nat46 = netdev_nat46_instance(sk->dev);
   if (is_valid_nat46(nat46)) {
     nat46->refcount++;
     spin_unlock_bh(&ref_lock);
@@ -60,6 +64,19 @@ nat46_instance_t *get_nat46_instance(struct sk_buff *sk) {
     pr_err("[nat46] get_nat46_instance: Could not find a valid NAT46 instance!");
     return NULL;
   }
+}
+
+/* Replace *slot with new_nat46 under ref_lock and return the previous
+ * instance, or NULL if the slot was empty. The caller takes over the slot's
+ * reference to it and releases it with release_nat46_instance(). This is
+ * not done here because release_nat46_instance() takes ref_lock itself. */
+nat46_instance_t *nat46_swap_instance(nat46_instance_t **slot, nat46_instance_t *new_nat46) {
+  nat46_instance_t *old;
+  spin_lock_bh(&ref_lock);
+  old = *slot;
+  *slot = new_nat46;
+  spin_unlock_bh(&ref_lock);
+  return old;
 }
 
 void release_nat46_instance(nat46_instance_t *nat46) {
