@@ -98,10 +98,14 @@ void *netdev_nat46_instance(struct net_device *dev) {
 
 static void netdev_nat46_set_instance(struct net_device *dev, nat46_instance_t *new_nat46) {
 	nat46_netdev_priv_t *priv = netdev_priv(dev);
-	if(priv->nat46) {
-		release_nat46_instance(priv->nat46);
+	/* Replace the instance under ref_lock, then release the old one.
+	 * Because the pointer is replaced first, priv->nat46 never points
+	 * at freed memory; the old instance is freed when its last
+	 * reference is dropped. */
+	nat46_instance_t *old = nat46_swap_instance(&priv->nat46, new_nat46);
+	if (old) {
+		release_nat46_instance(old);
 	}
-	priv->nat46 = new_nat46;
 }
 
 static void nat46_netdev_setup(struct net_device *dev)
