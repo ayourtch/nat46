@@ -348,8 +348,12 @@ void nat64_show_all_configs(struct net *net, struct seq_file *m) {
 	dev_lock_list();
 	dev = first_net_device(net);
 	while (dev) {
-		if(is_nat46(dev)) {
-			nat46_instance_t *nat46 = netdev_nat46_instance(dev);
+		/* Hold a reference while formatting, because a concurrent
+		 * config, insert, remove or del can replace or clear this
+		 * instance and release it. Skip non-nat46 devices and devices
+		 * that have no valid instance, such as one being deleted. */
+		nat46_instance_t *nat46 = is_nat46(dev) ? get_nat46_instance_dev(dev) : NULL;
+		if(nat46) {
 			int ipair = -1;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6,9,0)
 			char *buf = kmalloc(NAT46_CFG_BUFLEN + 1, GFP_ATOMIC);
@@ -369,6 +373,7 @@ void nat64_show_all_configs(struct net *net, struct seq_file *m) {
 				seq_printf(m,"\n");
 				kfree(buf);
 			}
+			release_nat46_instance(nat46);
 		}
 		dev = next_net_device(dev);
 	}

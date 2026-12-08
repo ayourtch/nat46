@@ -66,6 +66,25 @@ nat46_instance_t *get_nat46_instance(struct sk_buff *sk) {
   }
 }
 
+/* Like get_nat46_instance(), but look up the instance from a net_device
+ * instead of an skb. Return it with a reference held, or NULL if the device
+ * has no valid instance. The caller drops the reference with
+ * release_nat46_instance(). */
+nat46_instance_t *get_nat46_instance_dev(struct net_device *dev) {
+  nat46_instance_t *nat46;
+
+  spin_lock_bh(&ref_lock);
+  nat46 = netdev_nat46_instance(dev);
+  if (is_valid_nat46(nat46)) {
+    nat46->refcount++;
+    spin_unlock_bh(&ref_lock);
+    return nat46;
+  }
+  spin_unlock_bh(&ref_lock);
+  pr_err("[nat46] get_nat46_instance_dev: Could not find a valid NAT46 instance!\n");
+  return NULL;
+}
+
 /* Replace *slot with new_nat46 under ref_lock and return the previous
  * instance, or NULL if the slot was empty. The caller takes over the slot's
  * reference to it and releases it with release_nat46_instance(). This is
