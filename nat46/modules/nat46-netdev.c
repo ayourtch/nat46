@@ -98,10 +98,14 @@ void *netdev_nat46_instance(struct net_device *dev) {
 
 static void netdev_nat46_set_instance(struct net_device *dev, nat46_instance_t *new_nat46) {
 	nat46_netdev_priv_t *priv = netdev_priv(dev);
-	if(priv->nat46) {
-		release_nat46_instance(priv->nat46);
+	/* Replace the instance under ref_lock, then release the old one.
+	 * Because the pointer is replaced first, priv->nat46 never points
+	 * at freed memory; the old instance is freed when its last
+	 * reference is dropped. */
+	nat46_instance_t *old = nat46_swap_instance(&priv->nat46, new_nat46);
+	if (old) {
+		release_nat46_instance(old);
 	}
-	priv->nat46 = new_nat46;
 }
 
 static void nat46_netdev_setup(struct net_device *dev)
@@ -258,8 +262,16 @@ int nat46_insert(struct net *net, char *devname, char *buf) {
 		nat46_instance_t *nat46 = netdev_nat46_instance(dev);
 		nat46_instance_t *nat46_new = alloc_nat46_instance(nat46->npairs+1, nat46, 0, 1, -1);
 		if(nat46_new) {
-			netdev_nat46_set_instance(dev, nat46_new);
+			/* Parse the new rule into nat46_new before the
+			 * packet path can see it, and publish it only if
+			 * the whole rule was accepted. On failure nat46_new
+			 * is released and the live instance is unchanged. */
 			ret = nat46_set_ipair_config(nat46_new, 0, buf, strlen(buf));
+			if (0 == ret) {
+				netdev_nat46_set_instance(dev, nat46_new);
+			} else {
+				release_nat46_instance(nat46_new);
+			}
 		} else {
 			pr_err("Could not insert a new rule on device %s\n", devname);
 		}
@@ -271,7 +283,21 @@ int nat46_configure(struct net *net, char *devname, char *buf) {
 	struct net_device *dev = find_dev(net, devname);
 	if(dev) {
 		nat46_instance_t *nat46 = netdev_nat46_instance(dev);
-		return nat46_set_config(nat46, buf, strlen(buf));
+		/* Apply the update to a private copy (nat46_new) instead of the
+		 * live rule table, so the packet path sees either the old
+		 * rules or the complete new rules. A rejected update leaves
+		 * the live rules unchanged. */
+		nat46_instance_t *nat46_new = alloc_nat46_instance(nat46->npairs, nat46, 0, 0, -1);
+		int ret = -1;
+		if(nat46_new) {
+			ret = nat46_set_config(nat46_new, buf, strlen(buf));
+			if (0 == ret) {
+				netdev_nat46_set_instance(dev, nat46_new);
+			} else {
+				release_nat46_instance(nat46_new);
+			}
+		}
+		return ret;
 	} else {
 		return -1;
 	}
@@ -322,8 +348,12 @@ void nat64_show_all_configs(struct net *net, struct seq_file *m) {
 	dev_lock_list();
 	dev = first_net_device(net);
 	while (dev) {
-		if(is_nat46(dev)) {
-			nat46_instance_t *nat46 = netdev_nat46_instance(dev);
+		/* Hold a reference while formatting, because a concurrent
+		 * config, insert, remove or del can replace or clear this
+		 * instance and release it. Skip non-nat46 devices and devices
+		 * that have no valid instance, such as one being deleted. */
+		nat46_instance_t *nat46 = is_nat46(dev) ? get_nat46_instance_dev(dev) : NULL;
+		if(nat46) {
 			int ipair = -1;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6,9,0)
 			char *buf = kmalloc(NAT46_CFG_BUFLEN + 1, GFP_ATOMIC);
@@ -343,6 +373,7 @@ void nat64_show_all_configs(struct net *net, struct seq_file *m) {
 				seq_printf(m,"\n");
 				kfree(buf);
 			}
+			release_nat46_instance(nat46);
 		}
 		dev = next_net_device(dev);
 	}
