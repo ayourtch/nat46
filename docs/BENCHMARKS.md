@@ -237,6 +237,17 @@ rate limit after ~18 tests, which is why the paired 8-stream test is the one use
 
 Reproduction: `scripts/bench-paired.sh`, `scripts/sampler-v2.sh`, `scripts/parse-core-s.py`.
 
+### Rejected: patch 008 micro bundle
+
+Five per-packet micro-optimisations (per-CPU IP ID; instance resolved once in the wrapper
+instead of a second lookup with a nested RCU section; removal of the no-op `skb_dst_drop`;
+`hop_limit` instead of a 40-byte `struct ipv6hdr` copy; inline TX counters) were built as
+`r7` and tested with a paired **module-swap** A/B (8 streams, ~960 Mbps, 14 pairs):
+r7 - r6 = -0.09 core-s/GB (sd 0.76, t = -0.4), i.e. no effect. The first block looked like
+-5 %, the second +5 %, so the ranking inverted with time. Not adopted: the per-packet header
+cost is already below the session noise, and the remaining cost is per byte.
+
+
 ## Reproducing the measurement
 
 `scripts/bench.sh` and `scripts/sampler.sh` are copied from the measurement rig; point them at your
