@@ -212,6 +212,31 @@ warning/oops) are listed in `docs/SINGLE-PASS.md`; the remaining robustness item
   for `NETIF_F_SG`). Bulk throughput runs do not prove DF/PMTU, mixed port-forward or
   offloads-off correctness — those functional gates remain listed in `docs/GSO-NOTES.md`.
 
+
+## 2026-12-12: paired A/B at line rate (patch 007)
+
+The block-ordered batteries were not conclusive: in every one the last block won, whatever the
+variant, because of a monotonic time trend. The valid comparison toggles the fastpath **within
+the same build**, every run, alternating the order.
+
+* Traffic: 8 parallel HTTP streams to an Ookla server (`/download?size=2G`), ~880 Mbps aggregate
+  and ~960 Mbps in the full windows; single server, same client.
+* Measurement: 1 s sampler on the router (`/proc/stat` + `eth1` rx_bytes); core-s/GB computed
+  only over the intervals with `eth1` RX > 500 Mbps, so no clock alignment is needed.
+* Design: same module, `wan`/`nowan` binding toggled every run, order alternated; 6+6 pairs on
+  the 007 build and 6 on the P5-only build.
+
+| Build | ON | OFF | Delta (95 % CI) | t | Effect |
+|---|---|---|---|---|---|
+| 007 (P5+P6) | 8.76 | 9.33 | -0.57 +- 0.26 | -4.8 | **-6.1 %** |
+| P5 only | 9.28 | 9.17 | +0.11 +- 0.25 | +1.1 | +1.2 % (ns) |
+
+For reference, the confounded block runs were: CLI single run per config 12.93 (r4) / 12.43 (r5) /
+11.61 (007); 4-stream blocks 11.40 (007) / 11.13 (r5) / 10.67 (r4). The CLI also hit a per-client
+rate limit after ~18 tests, which is why the paired 8-stream test is the one used.
+
+Reproduction: `scripts/bench-paired.sh`, `scripts/sampler-v2.sh`, `scripts/parse-core-s.py`.
+
 ## Reproducing the measurement
 
 `scripts/bench.sh` and `scripts/sampler.sh` are copied from the measurement rig; point them at your

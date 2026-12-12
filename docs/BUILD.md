@@ -112,7 +112,7 @@ Expected metadata (`modinfo` on the built module / `apk adbdump` on the package)
 | `uname -r` / kernel release | `6.12.112` |
 | `modinfo -F vermagic` | `6.12.112 SMP mod_unload aarch64` |
 | `modinfo -F depends` | `nf_defrag_ipv6` |
-| apk name/version | `kmod-nat46-6.12.112.2025.04.23~04923c51-r2` |
+| apk name/version | `kmod-nat46-6.12.112.2025.04.23~04923c51-r6` |
 | apk kernel dependency | `kernel=6.12.112~f0a7348f9cb959e1bf4d0447669b031e-r1` |
 | apk arch | `aarch64_cortex-a53` |
 | apk files | `etc/modules.d/33-nat46`, `lib/apk/packages/kmod-nat46.list`, `lib/modules/6.12.112/nat46.ko` |
@@ -126,8 +126,8 @@ toolchain/SDK extraction and on strip settings; **always recompute for your own 
 | stock `nat46.ko` (identical to the module installed on the device) | 41784 | `bcf5e0392d856465c54d40ef539c390bd659775e14d14fa5d50e2b081d33dee6` |
 | stock `nat46.unstripped.ko` | 280544 | `718a3e74fef3387248fa161ebb99db3a587250f85a294aff761220f90d02da6d` |
 | stock apk `-r1` | 16411 | `e74e2838bb9d7ea8a28392f1739cc000c5a96270e286aee7e25c267ec438fe29` |
-| patched `nat46.ko` | 314624 | `d93d16c58b4a8063384668966b7bf8cf71758293df7ce0ebef83d823e01cd641` |
-| patched apk `-r2` | 18468 | `b5e9c41f669ade819b03380b5ae886e40fb52f443df0f2e53d3ce4977726792b` |
+| patched `nat46.ko` (r6, installed/stripped) | 58720 | `082a3c2aade518f8cc5ad66d3b7fafc0fbd146a489dd8019ca94f714dc64cbf6` |
+| patched apk `-r6` (001-004 + 006 + 007) | 22725 | `a8f8ae7ec3b939eba5030f36d6dde854d3450ff16de93e500c1403003f1c5cc4` |
 
 `modinfo` comparison against a stock device (read-only check) must show identical vermagic, depends,
 `.ko` size and apk kernel version/arch; a kmod with a different vermagic can be accepted by `apk` and

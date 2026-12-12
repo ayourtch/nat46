@@ -35,3 +35,16 @@ Notes:
   should stay off on the bound underlay.
 * Item 5's pass criterion is deliberately "identical to stock": the
   fragment limitation predates this patch series.
+
+## Patch 007 (GSO aggregates) — adopted, tests pending
+
+Patch 007 extends the single-pass hook to classic-GRO TCP superpackets.
+It was staged-tested (load from `/tmp`, WAN up, CE route, ping, 0
+warnings, path confirmed by the rate-limited `fastpath GSO TCPv6`
+debug line) and measured against the same build with the binding
+toggled: no delta outside the WAN noise (see `SINGLE-PASS.md`).
+It is **installed** as `kmod-nat46 r6` (paired A/B at line rate:
+8.76 vs 9.33 core-s/GB, -6.1 %, t=-4.8). Its robustness cases must be
+added to the list above before the build is declared official: GSO
+aggregates under bind/unbind, GSO with ECN, GSO through
+DNAT/port-forward, GSO at the MSS boundary and GSO with RPS enabled.

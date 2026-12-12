@@ -35,6 +35,10 @@ POST_ROUTING, `dev_queue_xmit` on the MAP device and the backlog
 round-trip) for plain non-GSO packets. Upload is not accelerated
 (see [Upload](#upload-is-deliberately-not-accelerated)).
 
+A paired A/B at line rate later showed that P5's own gain is small and
+not statistically significant; the validated gain is P6's -6.1 %
+(see [GSO aggregates](#gso-aggregates-patch-007-adopted)).
+
 ## How it works
 
 ### Hook placement
@@ -202,9 +206,11 @@ are in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Limits and open work
 
-* Download-only, plain non-GSO TCP/UDP only; GSO superpackets keep
-  taking the stock/GSO xmit path (with `rx-gro-list off` they still
-  benefit from patch 004, just not from this hook).
+* Download-only. Patch 007 (adopted) extends the hook to
+  classic-GRO TCP aggregates; plain non-GSO TCP/UDP and those
+  aggregates are handled, while ICMPv6, fragments, fraglist and
+  ineligible GSO keep the stock/P4 path (with `rx-gro-list off` they
+  still benefit from patch 004, just not from this hook).
 * Fragments keep their pre-existing behaviour; this patch neither
   fixes nor worsens the known fragmented-traffic limitation.
 * The runtime hook costs a fast ifindex check on every IPv6 packet
@@ -217,3 +223,37 @@ are in [BENCHMARKS.md](BENCHMARKS.md).
   end-to-end DNAT/MAC-block/DNS-block validation, and a test with
   IPv6 re-enabled on the LAN. See [ROBUSTNESS-TODO.md](ROBUSTNESS-TODO.md)
   for the objective and pass criterion of each.
+
+## GSO aggregates (patch 007, adopted)
+
+Patch 007 extends the hook to classic-GRO TCP superpackets: the
+aggregate is translated once inside the hook (reusing
+`nat46_gso_tcp_eligible()` and the P4 seed/gso_type conversion) and
+reinjected with `netif_receive_skb()`, removing the v6 routing /
+conntrack / FORWARD / `dev_queue_xmit` / backlog round trip for the
+bulk of a download. It was built with the 25.12.6 SDK
+(`6.12.112 SMP mod_unload aarch64`), staged-tested (WAN up, CE `/128`
+route, ping, 0 warnings) and confirmed by the rate-limited debug line
+`[nat46] fastpath GSO TCPv6`.
+
+Validated with a paired A/B at line rate: 8 parallel HTTP streams to
+an Ookla server (~880 Mbps aggregate, ~960 Mbps in the selected
+windows), 1 s sampler on the router, CPU and bytes over the windows
+with eth1 RX > 500 Mbps, binding toggled on/off every run on the same
+module, 6+6 pairs:
+
+| Build | ON | OFF | Delta (95 % CI) | t | Effect |
+|---|---|---|---|---|---|
+| 007 (P5+P6) | 8.76 | 9.33 | -0.57 +- 0.26 | -4.8 | **-6.1 %** |
+| P5 only | 9.28 | 9.17 | +0.11 +- 0.25 | +1.1 | +1.2 % (ns) |
+
+The plain fastpath (P5) alone has no measurable effect; the gain
+comes from the GSO fastpath, and P6 requires P5. Earlier
+block-ordered comparisons (CLI: 12.93 / 12.43 / 11.61; 4 streams:
+11.40 / 11.13 / 10.67) are not evidence: in both the last block won
+regardless of the variant, because of a monotonic time trend. Only
+the paired design is used.
+
+Decision: **adopted** as `kmod-nat46 r6`. The GSO-specific robustness
+cases (aggregates under bind/unbind, ECN, DNAT, RPS, MSS boundary)
+are in [ROBUSTNESS-TODO.md](ROBUSTNESS-TODO.md).
