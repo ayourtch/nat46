@@ -245,7 +245,11 @@ instead of a second lookup with a nested RCU section; removal of the no-op `skb_
 `r7` and tested with a paired **module-swap** A/B (8 streams, ~960 Mbps, 14 pairs):
 r7 - r6 = -0.09 core-s/GB (sd 0.76, t = -0.4), i.e. no effect. The first block looked like
 -5 %, the second +5 %, so the ranking inverted with time. Not adopted: the per-packet header
-cost is already below the session noise, and the remaining cost is per byte.
+cost is already below the session noise, and the remaining cost is per byte. `core-s/GB` also
+depends on the achieved throughput (a lower rate means smaller GRO aggregates and more CPU per
+byte), so the block means were re-checked with a fixed-rate test (5 streams, `--limit-rate 20M`,
+6 pairs, runs at >=750 Mbps only): r7 - r6 = 0.00 +- 0.28 (t = 0). The earlier -5 % / +5 %
+blocks were rate and batch artifacts, not a module effect.
 
 
 ## Reproducing the measurement
