@@ -147,13 +147,15 @@ toolchain/SDK extraction and on strip settings; **always recompute for your own 
 | stock apk `-r1` | 16411 | `e74e2838bb9d7ea8a28392f1739cc000c5a96270e286aee7e25c267ec438fe29` |
 | patched `nat46.ko` (r6, installed/stripped; historical, pre-merge) | 58720 | `082a3c2aade518f8cc5ad66d3b7fafc0fbd146a489dd8019ca94f714dc64cbf6` |
 | patched apk `-r6` (001-004 + 006 + 007; historical, pre-merge) | 22725 | `a8f8ae7ec3b939eba5030f36d6dde854d3450ff16de93e500c1403003f1c5cc4` |
-| merge `nat46.ko` (`b750caa`, built, pending on-hardware validation) | 59864 | `6559f324fc8b38cca25873419e0ad6fab98bee6c2c0fb99625a1ef675fa58195` |
-| merge apk `-r8` (`2026.12.13~b750caab`, built, pending on-hardware validation) | 23211 | — |
+| merge `nat46.ko` (`b750caa`, **validated on hardware 2026-12-13**, installed) | 59864 | `6559f324fc8b38cca25873419e0ad6fab98bee6c2c0fb99625a1ef675fa58195` |
+| merge apk `-r8` (`2026.12.13~b750caab`, **validated on hardware 2026-12-13**, installed) | 23211 | `c5da987d0d3070b974a78d70d2c8bef7e125f92dcf5cd879ddf66261f986e9a9` |
 
-The `-r8` rows are **built, pending on-hardware validation** as of 2026-12-13:
-the package was built and verified (`modinfo` vermagic/depends, contents), but
-it has not been installed or soak-tested on the router yet. The r6 rows above
-remain the last on-hardware-validated build.
+The `-r8` rows were built and verified on 2026-12-13, then installed on a
+GL-MT6000 (kernel 6.12.112) after a volatile tmpfs load and a 20 min soak with
+0 warnings; the module was verified again after reboot and a paired A/B against
+the pre-merge `r6` build showed no measurable difference (see
+`docs/UPSTREAM-SYNC.md`). The r6 rows above stay as the historical pre-merge
+reference.
 
 `modinfo` comparison against a stock device (read-only check) must show identical vermagic, depends,
 `.ko` size and apk kernel version/arch; a kmod with a different vermagic can be accepted by `apk` and

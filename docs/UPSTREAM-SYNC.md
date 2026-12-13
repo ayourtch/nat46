@@ -74,17 +74,29 @@ known `STAGING_DIR` notice.
 | Artifact | Size | SHA256 |
 |---|---|---|
 | `nat46.ko` | 59864 | `6559f324fc8b38cca25873419e0ad6fab98bee6c2c0fb99625a1ef675fa58195` |
-| `kmod-nat46-6.12.112.2026.12.13~b750caab-r8.apk` | 23211 | — (see BUILD.md) |
+| `kmod-nat46-6.12.112.2026.12.13~b750caab-r8.apk` | 23211 | `c5da987d0d3070b974a78d70d2c8bef7e125f92dcf5cd879ddf66261f986e9a9` |
 
 `vermagic: 6.12.112 SMP mod_unload aarch64`, `depends: nf_defrag_ipv6`.
-Status: **built, pending on-hardware validation** — the r6 package on the
-router is still the pre-merge build (see `docs/RUNBOOK.md`).
+Status: **validated on hardware (2026-12-13)** — volatile load from tmpfs followed by a 20 min
+soak (0 warnings), a paired A/B against the pre-merge `r6` build on the same session
+(`r6` 6.63/6.76 vs merged 6.91/6.46 core-s/GB at ~978 Mbps with the v4 flowtable: no measurable
+difference), then installed persistently as `-r8` and verified after reboot
+(`wan6_4` up, CE route, fastpath rebind at 21.9 s, 0 warnings, 5.57 core-s/GB at 974 Mbps in
+steady state).
+
+Staged load on OpenWrt 25.12.6: `/sbin/insmod` is `kmodloader` and resolves modules **by name**
+inside `/lib/modules/<version>/`, so `insmod /tmp/foo.ko` fails with `Failed to find foo`. To load
+from tmpfs, put the file in `/tmp/modules/6.12.112/<name>.ko` and run
+`LD_LIBRARY_PATH=/tmp insmod <name>` (kmodloader builds its search path from `LD_LIBRARY_PATH`);
+delete the file afterwards — the module stays in RAM and the persistent file is untouched.
 
 ## Limits
 
-* Verification is build + static checks + userspace models; the robustness
-  suite (soak with bind/unbind, ICMPv6 errors, fragments) still has to be
-  re-run on hardware (`docs/ROBUSTNESS-TODO.md`).
+* Verified so far: build + static checks + userspace models, a 20 min soak on
+  the GL-MT6000 with repeated module swaps/binding cycles (0 warnings) and a
+  paired A/B against the pre-merge build (parity). The longer robustness suite
+  (30-60 min soak, ICMPv6 error translation, fragments, external port-forward)
+  is still open (`docs/ROBUSTNESS-TODO.md`).
 * Behaviour deltas vs the pre-merge fork: non-zero inner IPv4 ID for ICMPv6
   errors, DS byte copied v6→v4 unless `ip_tos_ignore=1`, `/proc` writes need
   `CAP_NET_ADMIN`.

@@ -8,6 +8,13 @@ upload fallback, 12 bind/unbind cycles under parallel downloads,
 DHCPv6 restore, boot-time hotplug binding) is not mistaken for full
 robustness coverage. Status for every item is **to do**.
 
+Update 2026-12-13: the branch now includes upstream master `bcbd3e3` (merge
+`b750caa`: parser bounds, `is_nat46` OOB guard, ICMPv6 minimum-length checks,
+`CAP_NET_ADMIN` on `/proc` writes). On a GL-MT6000 the merged module ran a
+20 min soak with repeated module swaps and binding cycles at line rate with
+0 warnings; items 2 (30-60 min soak), 4 (ICMPv6 errors) and 5 (fragments) are
+still open, so the table below stands unchanged.
+
 General rule for all items: run with the binding active
 (`wan map-wan6_4 eth1.101` via `/proc/net/nat46/control` or the
 `scripts/20-nat46-singlepass` hotplug), watch `dmesg`/`logread` for

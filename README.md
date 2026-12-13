@@ -8,6 +8,13 @@ against kernel 6.12.112. The pre-merge patch series against `04923c5` (the revis
 the OpenWrt v25.12.6 `kmod-nat46` package) is kept unchanged under `patches/04923c5/`.
 Nothing is installed automatically.
 
+**Status (2026-12-13):** the merged build is validated end-to-end on a GL-MT6000. Volatile
+load from tmpfs (20 min soak, 0 warnings), paired A/B against the previous build (6.63/6.76 vs
+6.91/6.46 core-s/GB at ~978 Mbps: parity), then installed persistently as
+`kmod-nat46-6.12.112.2026.12.13~b750caab-r8` and verified after reboot (5.57 core-s/GB at
+974 Mbps in steady state with the v4 flowtable). Details:
+[docs/UPSTREAM-SYNC.md](docs/UPSTREAM-SYNC.md).
+
 ## Why
 
 Native IPv6 forwarding is cheap on this SoC because the PPE offloads it; IPv4 through NAT46 is

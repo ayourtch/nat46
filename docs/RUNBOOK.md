@@ -74,35 +74,36 @@ automatically returns to stock.
 ### 3.1 Exact sequence
 
 ```sh
-# 0) From the workstation: copy the custom .ko to /tmp on the router (tmpfs!)
-scp nat46-custom.ko router:/tmp/nat46-custom.ko
+# 0) From the workstation: copy the custom .ko into a tmpfs module folder.
+#    On OpenWrt 25.12.6 /sbin/insmod is kmodloader and looks modules up BY NAME
+#    under /lib/modules/<version>/: `insmod /tmp/nat46.ko` fails with
+#    "Failed to find nat46". kmodloader builds its search folders from
+#    LD_LIBRARY_PATH, so a tmpfs load is:
+ssh router 'mkdir -p /tmp/modules/6.12.112'
+cat nat46-custom.ko | ssh router 'cat > /tmp/modules/6.12.112/nat46-custom.ko'
 
 # 1) Verify compatibility BEFORE loading it
-ssh router 'sha256sum /tmp/nat46-custom.ko; modinfo /tmp/nat46-custom.ko | grep -E "vermagic|depends"'
+ssh router 'sha256sum /tmp/modules/6.12.112/nat46-custom.ko; grep -a -o "vermagic=6.12.112 SMP mod_unload aarch64" /tmp/modules/6.12.112/nat46-custom.ko'
 #    expected vermagic: 6.12.112 SMP mod_unload aarch64
-#    expected depends:  nf_defrag_ipv6
+#    (modinfo on the router only resolves modules under /lib/modules)
 
-# 2) Bring the MAP-T datapath down BEFORE rmmod
-ssh router 'ifdown wan6_4 2>/dev/null; ifdown wan6 2>/dev/null; sleep 1; ip link show map-wan6_4 || echo "device removed"'
-#    If the device is still present:
-ssh router 'echo del map-wan6_4 > /proc/net/nat46/control; ip link show map-wan6_4 || echo "device removed"'
+# 2) Bring the MAP-T datapath down BEFORE rmmod — one atomic sequence, never
+#    `ifdown wan6_4` (the dynamic interface); ifdown wan6 tears down wan6_4 too
+ssh router 'ifdown wan6; sleep 1; ls /sys/class/net/ | grep -q map-wan6_4 && echo del map-wan6_4 > /proc/net/nat46/control; lsmod | grep nat46; awk "/^nat46 /{print}" /proc/modules'
 
-# 3) Check for residual references
-ssh router 'lsmod | grep nat46; cat /proc/net/nat46/control 2>/dev/null'
+# 3) Swap the module (if rmmod says "Module nat46 is in use": STOP, never rmmod -f)
+ssh router 'rmmod nat46 && LD_LIBRARY_PATH=/tmp insmod nat46-custom && rm -f /tmp/modules/6.12.112/nat46-custom.ko && lsmod | grep nat46'
+#    The .ko is deleted from tmpfs straight away; the loaded module stays in RAM.
 
-# 4) Only now swap the module
-ssh router 'rmmod nat46 && insmod /tmp/nat46-custom.ko && lsmod | grep nat46'
-#    If rmmod says "Module nat46 is in use": STOP. Never use rmmod -f.
-#    Go back to step 2 and check device/references.
-
-# 5) Bring MAP-T back up and verify
-ssh router 'ifup wan6; sleep 2; ifup wan6_4; sleep 2; ifstatus wan6_4 | grep -E "\"up\"|\"l3_device\"|\"proto\""; dmesg | tail -20; cat /proc/net/nat46/control'
+# 4) Bring MAP-T back up (no `ifup wan6_4`: wan6 recreates it) and verify
+ssh router 'ifup wan6; for i in $(seq 1 30); do ifstatus wan6_4 2>/dev/null | grep -q "\"up\": true" && break; sleep 4; done; ifstatus wan6_4 | grep -E "\"up\"|\"l3_device\"|\"proto\""; dmesg | tail -20'
+#    wan6_4 usually comes up in 16-25 s; wait up to ~2 min before calling it a failure.
 ```
 
 Functional test: real IPv4 traffic for **at least 15–30 min** (speedtest / download / ping) while
 monitoring `logread -f` and `dmesg -T | tail`. `scripts/staged-test.sh` automates this sequence with
-automatic rollback on failure — copy it to the router and run it in the background, do not run it
-from this repository.
+automatic rollback on failure — note that its `insmod` lines predate OpenWrt 25.12.6's kmodloader
+behaviour (see step 0/3) and need the `LD_LIBRARY_PATH` form.
 
 ### 3.2 Why a crash in this phase does not need a reflash
 
@@ -114,12 +115,16 @@ from this repository.
 
 ### 3.3 Immediate rollback from the staged test
 
-Preferred (safe): `ssh router reboot` → stock is back at boot.
+Preferred (safe): `ssh router reboot` → the module on disk is back at boot. On a device that
+never had a custom package installed that is stock; on a device already carrying a persistent
+custom kmod it is *that* kmod, so check `dmesg | grep "nat46: module (version"` after the reboot.
 
 Without a reboot (if the session must be kept):
 
 ```sh
-ssh router 'ifdown wan6_4 2>/dev/null; ifdown wan6 2>/dev/null; echo del map-wan6_4 > /proc/net/nat46/control 2>/dev/null; rmmod nat46; insmod /lib/modules/6.12.112/nat46.ko; ifup wan6; sleep 2; ifup wan6_4'
+ssh router 'ifdown wan6; sleep 1; echo del map-wan6_4 > /proc/net/nat46/control 2>/dev/null; rmmod nat46; insmod nat46; ifup wan6'
+#    `insmod nat46` loads /lib/modules/6.12.112/nat46.ko by name (kmodloader);
+#    wan6 recreates wan6_4, no `ifup wan6_4`.
 ```
 
 **Keep in mind:** `rmmod` with an active device may fail or leave dependent references; always bring
