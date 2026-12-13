@@ -21,6 +21,7 @@
 #include <linux/if_vlan.h>
 #include <net/dst.h>
 #include <net/route.h>
+#include <net/dsfield.h>
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4,19,0)
 #include <net/ipv6.h>
 #else
@@ -135,6 +136,9 @@ static int try_parse_ipv6_prefix(struct in6_addr *pref, int *pref_len, char *arg
     *arg_plen++ = 0;
     if (pref_len) {
       *pref_len = simple_strtol(arg_plen, NULL, 10);
+      if ((*pref_len < 0) || (*pref_len > 128)) {
+        return -1;
+      }
     }
   }
   err = (1 != in6_pton(arg, -1, (u8 *)pref, '\0', NULL));
@@ -148,6 +152,9 @@ static int try_parse_ipv4_prefix(u32 *v4addr, int *pref_len, char *arg) {
     *arg_plen++ = 0;
     if (pref_len) {
       *pref_len = simple_strtol(arg_plen, NULL, 10);
+      if ((*pref_len < 0) || (*pref_len > 32)) {
+        return -1;
+      }
     }
   }
   err = (1 != in4_pton(arg, -1, (u8 *)v4addr, '/', NULL));
@@ -172,8 +179,14 @@ static int try_parse_rule_arg(nat46_xlate_rule_t *rule, char *arg_name, char **p
     err = try_parse_ipv4_prefix(&rule->v4_pref, &rule->v4_pref_len, val);
   } else if (0 == strcmp(arg_name, "ea-len")) {
     rule->ea_len = simple_strtol(val, NULL, 10);
+    if ((rule->ea_len < 0) || (rule->ea_len > 48)) {
+      err = -1;
+    }
   } else if (0 == strcmp(arg_name, "psid-offset")) {
     rule->psid_offset = simple_strtol(val, NULL, 10);
+    if ((rule->psid_offset < 0) || (rule->psid_offset > 16)) {
+      err = -1;
+    }
   } else if (0 == strcmp(arg_name, "style")) {
     if (0 == strcmp("MAP", val)) {
       rule->style = NAT46_XLATE_MAP;
@@ -960,11 +973,12 @@ static void *get_next_header_ptr6(void *pv6, int v6_len) {
 }
 
 static void fill_v4hdr_from_v6hdr(struct iphdr * iph, struct ipv6hdr *ip6h, __u32 v4saddr, __u32 v4daddr, __u16 id, __u16 frag_off, __u16 proto, int l3_payload_len) {
+  int tos = ip_tos_ignore ? 0 : ipv6_get_dsfield(ip6h);
   iph->ttl = ip6h->hop_limit;
   iph->saddr = v4saddr;
   iph->daddr = v4daddr;
   iph->protocol = proto;
-  *((__be16 *)iph) = htons((4 << 12) | (5 << 8) | (0x00/*tos*/ & 0xff));
+  *((__be16 *)iph) = htons((4 << 12) | (5 << 8) | (tos & 0xff));
   iph->frag_off = frag_off;
   iph->id = id;
   iph->tot_len = htons( l3_payload_len + IPV4HDRSIZE );
@@ -1050,7 +1064,7 @@ static int xlate_payload6_to4(nat46_instance_t *nat46, void *pv6, void *ptrans_h
     return 0;
   }
   proto = ip6h->nexthdr;
-  ipid = 0;
+  ipid = get_next_ip_id();
   ipflags = htons(IP_DF);
   infrag_payload_len = ntohs(ip6h->payload_len);
 
@@ -1438,6 +1452,7 @@ static uint16_t nat46_fixup_icmp_parameterprob(nat46_instance_t *nat46, struct i
    */
   static int ptr4_6[] = { 0, 1, 4, 4, -1, -1, -1, -1, 7, 6, -1, -1, 8, 8, 8, 8, 24, 24, 24, 24, -1 };
   u8 *icmp_pptr = icmp_parameter_ptr(icmph);
+  u32 *icmp6_pptr = icmp6_parameter_ptr((struct icmp6hdr *)icmph);
   int new_pptr = -1;
   switch (icmph->code) {
     case 0:
@@ -1446,7 +1461,7 @@ static uint16_t nat46_fixup_icmp_parameterprob(nat46_instance_t *nat46, struct i
         icmph->code = 0;
         new_pptr = ptr4_6[*icmp_pptr];
         if(new_pptr >= 0) {
-          /* FIXME: update the parameter pointer in ICMPv6 with new_pptr value */
+          *icmp6_pptr = htonl(new_pptr);
         }
       } else {
         iph->protocol = NEXTHDR_NONE;
@@ -1519,6 +1534,7 @@ static uint16_t nat46_fixup_icmp_dest_unreach(nat46_instance_t *nat46, struct ip
    *
    */
 
+  u32 *pptr6 = icmp6_parameter_ptr((struct icmp6hdr *)icmph);
   u16 *pmtu = ((u16 *)icmph) + 3; /* IPv4-compatible MTU value is 16 bit */
 
   switch (icmph->code) {
@@ -1527,9 +1543,9 @@ static uint16_t nat46_fixup_icmp_dest_unreach(nat46_instance_t *nat46, struct ip
       icmph->code = 0;
       break;
     case 2:
-      /* FIXME: set ICMPv6 parameter pointer to 6 */
       icmph->type = 4;
       icmph->code = 1;
+      *pptr6 = htonl(6);
       break;
     case 3:
       icmph->code = 4;
@@ -1588,7 +1604,8 @@ static uint16_t nat46_fixup_icmp_dest_unreach(nat46_instance_t *nat46, struct ip
 /* Fixup ICMP->ICMP6 before IP header translation, according to http://tools.ietf.org/html/rfc6145 */
 
 static uint16_t nat46_fixup_icmp(nat46_instance_t *nat46, struct iphdr *iph, struct sk_buff *old_skb) {
-  struct icmphdr *icmph = (struct icmphdr *)(((u8 *)iph) + (iph->ihl << 2));
+  /* iph->ihl is checked inside ip4_input_not_interested to be sane */
+  struct icmphdr *icmph = (struct icmphdr *)((u8 *)iph + (iph->ihl << 2));
   uint16_t ret = 0;
 
   iph->protocol = NEXTHDR_ICMP;
@@ -2763,9 +2780,9 @@ int nat46_ipv4_input(struct sk_buff *old_skb) {
 	 * pointer, MTU) and fold the delta into the checksum now, so the
 	 * pseudoheader swap in ip6_update_csum() starts from a consistent
 	 * checksum (the embedded packet is NOT rewritten in this
-	 * direction; on this base some fixups are still FIXMEs, the
-	 * snapshot/fold works for both revisions). Word 1 is the checksum
-	 * itself and is skipped. */
+	 * direction; the snapshot/fold covers every word the fixup can
+	 * touch, including the upstream ICMPv6 parameter-pointer writes).
+	 * Word 1 is the checksum itself and is skipped. */
 	old_icmp_words[0] = ((u16 *)icmph)[0];
 	old_icmp_words[1] = ((u16 *)icmph)[1];
 	old_icmp_words[2] = ((u16 *)icmph)[2];
@@ -2847,10 +2864,9 @@ int nat46_ipv4_input(struct sk_buff *old_skb) {
   hdr6 = ipv6_hdr(skb);
   memset(hdr6, 0, v6packet_l3size);
 
-  /* build IPv6 header from the saved IPv4 fields */
-  /* 04923c51 stock uses the raw IPv4 TOS byte here; keep that
-   behaviour and avoid a dep on <net/dsfield.h> (1aca482). */
-  tclass = ip_tos_ignore ? 0 : v4hdr_saved.tos;
+  /* build IPv6 header from the saved IPv4 fields (upstream 1aca482:
+   * ip_tos_ignore now covers the DS field in both directions) */
+  tclass = ip_tos_ignore ? 0 : ipv4_get_dsfield(&v4hdr_saved);
   *(__be32 *)hdr6 = htonl(0x60000000 | (tclass << 20)) | flowlabel;
   hdr6->payload_len = htons(l4_payload_len + (add_frag_header?8:0));
   hdr6->nexthdr = v4hdr_saved.protocol;
@@ -2913,6 +2929,8 @@ use_copy:
   nf_reset_ct(new_skb);
 #endif
 
+  v6packet_l3size = IPV6HDRSIZE + (add_frag_header ? 8 : 0);
+  header_delta = v6packet_l3size - v4packet_l3size;
   if (header_delta > 0) {
     if (pskb_expand_head(new_skb, header_delta, 0, GFP_ATOMIC)) {
       nat46debug(0, "[nat46] Could not expand v4 skb for IPv6 header");
@@ -2930,9 +2948,9 @@ use_copy:
   hdr6 = ipv6_hdr(new_skb);
   memset(hdr6, 0, v6packet_l3size);
 
-  /* 04923c51 stock uses the raw IPv4 TOS byte here; keep that
-   behaviour and avoid a dep on <net/dsfield.h> (1aca482). */
-  tclass = ip_tos_ignore ? 0 : v4hdr_saved.tos;
+  /* build IPv6 header (upstream 1aca482: ip_tos_ignore now covers the
+   * DS field in both directions; <net/dsfield.h> is included above) */
+  tclass = ip_tos_ignore ? 0 : ipv4_get_dsfield(&v4hdr_saved); /* traffic class */
   *(__be32 *)hdr6 = htonl(0x60000000 | (tclass << 20)) | flowlabel;
   hdr6->payload_len = htons(l4_payload_len + (add_frag_header?8:0));
   hdr6->nexthdr = v4hdr_saved.protocol;
