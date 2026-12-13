@@ -35,6 +35,12 @@ Notes:
   should stay off on the bound underlay.
 * Item 5's pass criterion is deliberately "identical to stock": the
   fragment limitation predates this patch series.
+* The upstream robustness fixes (rule-parser bounds `927d60f`, ICMPv6
+  heap-overflow checks `7314a17`/`f2bb2eb`, `CAP_NET_ADMIN` on `/proc`
+  writes `bcbd3e3`, `is_nat46` OOB guard `795210f`) are now in this
+  branch (merge `b750caa`, `docs/UPSTREAM-SYNC.md`). Still to redo on
+  hardware with the merged build: the 20–30 min soak with bind/unbind
+  (item 2) and the ICMPv6-error test (item 4).
 
 ## Patch 007 (GSO aggregates) — adopted, tests pending
 

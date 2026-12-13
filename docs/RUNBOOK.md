@@ -8,6 +8,13 @@ is executed by this repository.
 Replace the example LAN address with your own if needed; `192.168.1.1` is used as the generic
 gateway/router address throughout.
 
+> **Status note (2026-12-13):** the pin/version facts below (stock `04923c51` package,
+> r1/r6 builds) describe the pre-merge state. The upstream-sync merge `b750caa`
+> (`kmod-nat46-6.12.112.2026.12.13~b750caab-r8`, see `docs/BUILD.md` §3–§4 and
+> `docs/UPSTREAM-SYNC.md`) is built but **not yet validated on the router** as of
+> 2026-12-13. The procedure in this runbook is unchanged; promote `-r8` only via
+> the staged sequence in §3, after the checks in `docs/ROBUSTNESS-TODO.md`.
+
 ---
 
 ## 0. Verdict

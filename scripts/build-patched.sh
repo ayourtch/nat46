@@ -4,7 +4,7 @@
 set -euo pipefail
 REPO="$(cd "${REPO:-$(dirname "$0")/..}" && pwd)"
 WORK="$(cd "${WORK:-$PWD/nat46-sdk-work}" && pwd)"
-SRC_PATCHES="$REPO/patches"
+SRC_PATCHES="$REPO/patches/04923c5"
 SDK="$WORK/sdk"
 RUNNER="$REPO/scripts/run-in-sdk.sh"
 ART="$WORK/artifacts"

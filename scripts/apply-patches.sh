@@ -10,7 +10,7 @@ BASE=04923c51039e8ca270c6f1dde3f04f3b36958089
 [ "$(git rev-parse HEAD)" = "$BASE" ] || {
   echo "WARNING: HEAD is not $BASE (found $(git rev-parse --short HEAD))" >&2
 }
-for p in "$HERE"/patches/00*.patch; do
+for p in "$HERE"/patches/04923c5/00*.patch; do
   echo "--- $(basename "$p") ---"
   git apply --check "$p"
   git apply "$p"

@@ -63,7 +63,10 @@ and fails with `Error opening terminal: unknown`.
 
 ## 3. Package source and patches
 
-The OpenWrt `kmod-nat46` Makefile pins the source to `04923c51` from `ayourtch/nat46`:
+The OpenWrt `kmod-nat46` Makefile pins the source to `04923c51` from `ayourtch/nat46`.
+The current source for this fork is **upstream master `bcbd3e3` + merge (fork commit
+`b750caab3a2d2d330917cf257ba5a2ae89c94ee2`)** — see `docs/UPSTREAM-SYNC.md`. Preferred build:
+pin the fork in the Makefile instead of re-applying patches:
 
 ```sh
 mkdir -p "$WORK/sdk/package/kernel/nat46"
@@ -71,36 +74,52 @@ curl -fsSL -o "$WORK/sdk/package/kernel/nat46/Makefile" \
   https://raw.githubusercontent.com/openwrt/openwrt/v25.12.6/package/kernel/nat46/Makefile
 ```
 
-Stock build (no patches):
-
-```sh
-./run-in-sdk.sh make -j4 package/kernel/nat46/compile
+```make
+PKG_SOURCE_URL:=https://github.com/tosomax/nat46.git
+PKG_SOURCE_PROTO:=git
+PKG_SOURCE_VERSION:=b750caab3a2d2d330917cf257ba5a2ae89c94ee2
+PKG_SOURCE_DATE:=2026.12.13
+PKG_MIRROR_HASH:=skip
+PKG_RELEASE:=8
 ```
 
-Patched build: copy `patches/00*.patch` from this repository to
-`$WORK/sdk/package/kernel/nat46/patches/` and move `PKG_RELEASE:=2` **before** the
-`$(eval $(call KernelPackage,nat46))` line in that Makefile:
+* `PKG_MIRROR_HASH:=skip` is required; without it the download fails with
+  `Cannot find appropriate hash command`.
+* `PKG_RELEASE:=8` must be set **before** the `$(eval $(call KernelPackage,nat46))` line.
+* Remove any residual patches in `$WORK/sdk/package/kernel/nat46/patches/`: the pinned
+  fork source already has the upstream fixes and all performance patches merged.
 
 ```sh
-cp /path/to/this-repo/patches/00*.patch "$WORK/sdk/package/kernel/nat46/patches/"
-sed -i '/^PKG_RELEASE:=/d' "$WORK/sdk/package/kernel/nat46/Makefile"
-sed -i '/KernelPackage,nat46/i PKG_RELEASE:=2' "$WORK/sdk/package/kernel/nat46/Makefile"
+# in $WORK/sdk/package/kernel/nat46/Makefile: set the variables above, then
+rm -f "$WORK/sdk/package/kernel/nat46/patches/"*.patch
 ./run-in-sdk.sh make -j4 package/kernel/nat46/clean || true
 ./run-in-sdk.sh make -j4 package/kernel/nat46/compile
 ```
 
-`scripts/build-patched.sh` does exactly this and copies the results into `$WORK/artifacts/patched/`.
-Note: `make -j4 package/kernel/nat46/compile` also builds the whole `package/kernel/linux` dependency
-(the slow part, ~3 min on 12 cores). The stock `.apk` produced with `-r1` is byte-identical to the
-package installed on the validated device; the patched one is `-r2`.
+Stock build (no patches, for comparison): `./run-in-sdk.sh make -j4 package/kernel/nat46/compile`
+with the unmodified OpenWrt Makefile. Note: the compile also builds the whole
+`package/kernel/linux` dependency (the slow part, ~3 min on 12 cores). The stock `.apk`
+produced with `-r1` is byte-identical to the package installed on the validated device;
+the fork-pinned merge build is `-r8`.
 
-Useful sanity check before building — verify the patches still apply in order to a fresh stock tree:
+Legacy alternative (pre-merge base): `scripts/build-patched.sh` copies
+`patches/04923c5/00*.patch` (001–004, 006, 007, unchanged) into
+`$WORK/sdk/package/kernel/nat46/patches/` and sets `PKG_RELEASE:=2` before the
+`KernelPackage` eval; it builds against the stock `04923c51` source. `patches/README.md`
+explains both bases.
+
+Useful sanity checks before building — verify the patches still apply on fresh trees:
 
 ```sh
+# Consolidated patch vs current upstream base
 git clone https://github.com/ayourtch/nat46.git /tmp/nat46-applycheck
 cd /tmp/nat46-applycheck
+git checkout -q bcbd3e3df42cee2caf1e98aad844f0203e90d896
+git apply --check /path/to/this-repo/patches/upstream-master/bcbd3e3-perf.patch
+
+# Legacy series vs the OpenWrt 25.12.6 pin
 git checkout -q 04923c51039e8ca270c6f1dde3f04f3b36958089
-for p in /path/to/this-repo/patches/00*.patch; do git apply --check "$p" && git apply "$p"; done
+for p in /path/to/this-repo/patches/04923c5/00*.patch; do git apply --check "$p" && git apply "$p"; done
 ```
 
 ## 4. Verification
@@ -112,7 +131,7 @@ Expected metadata (`modinfo` on the built module / `apk adbdump` on the package)
 | `uname -r` / kernel release | `6.12.112` |
 | `modinfo -F vermagic` | `6.12.112 SMP mod_unload aarch64` |
 | `modinfo -F depends` | `nf_defrag_ipv6` |
-| apk name/version | `kmod-nat46-6.12.112.2025.04.23~04923c51-r6` |
+| apk name/version | `kmod-nat46-6.12.112.2026.12.13~b750caab-r8` (merge build; historical r6: `~04923c51-r6`) |
 | apk kernel dependency | `kernel=6.12.112~f0a7348f9cb959e1bf4d0447669b031e-r1` |
 | apk arch | `aarch64_cortex-a53` |
 | apk files | `etc/modules.d/33-nat46`, `lib/apk/packages/kmod-nat46.list`, `lib/modules/6.12.112/nat46.ko` |
@@ -126,8 +145,15 @@ toolchain/SDK extraction and on strip settings; **always recompute for your own 
 | stock `nat46.ko` (identical to the module installed on the device) | 41784 | `bcf5e0392d856465c54d40ef539c390bd659775e14d14fa5d50e2b081d33dee6` |
 | stock `nat46.unstripped.ko` | 280544 | `718a3e74fef3387248fa161ebb99db3a587250f85a294aff761220f90d02da6d` |
 | stock apk `-r1` | 16411 | `e74e2838bb9d7ea8a28392f1739cc000c5a96270e286aee7e25c267ec438fe29` |
-| patched `nat46.ko` (r6, installed/stripped) | 58720 | `082a3c2aade518f8cc5ad66d3b7fafc0fbd146a489dd8019ca94f714dc64cbf6` |
-| patched apk `-r6` (001-004 + 006 + 007) | 22725 | `a8f8ae7ec3b939eba5030f36d6dde854d3450ff16de93e500c1403003f1c5cc4` |
+| patched `nat46.ko` (r6, installed/stripped; historical, pre-merge) | 58720 | `082a3c2aade518f8cc5ad66d3b7fafc0fbd146a489dd8019ca94f714dc64cbf6` |
+| patched apk `-r6` (001-004 + 006 + 007; historical, pre-merge) | 22725 | `a8f8ae7ec3b939eba5030f36d6dde854d3450ff16de93e500c1403003f1c5cc4` |
+| merge `nat46.ko` (`b750caa`, built, pending on-hardware validation) | 59864 | `6559f324fc8b38cca25873419e0ad6fab98bee6c2c0fb99625a1ef675fa58195` |
+| merge apk `-r8` (`2026.12.13~b750caab`, built, pending on-hardware validation) | 23211 | — |
+
+The `-r8` rows are **built, pending on-hardware validation** as of 2026-12-13:
+the package was built and verified (`modinfo` vermagic/depends, contents), but
+it has not been installed or soak-tested on the router yet. The r6 rows above
+remain the last on-hardware-validated build.
 
 `modinfo` comparison against a stock device (read-only check) must show identical vermagic, depends,
 `.ko` size and apk kernel version/arch; a kmod with a different vermagic can be accepted by `apk` and
