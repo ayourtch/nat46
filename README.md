@@ -79,6 +79,17 @@ caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and
   [docs/ROBUSTNESS-TODO.md](docs/ROBUSTNESS-TODO.md).
 * Binaries are not committed; hashes are documented in [docs/BUILD.md](docs/BUILD.md).
 
+## Staying in sync with upstream
+
+`scripts/upstream-status.sh` fetches upstream and prints what is new, which
+files both sides touched and whether a trial merge is clean or conflicting.
+The fork also runs `.github/workflows/upstream-sync.yml` daily (on its `master`
+branch, where scheduled workflows execute): it reports the same analysis in a
+rolling issue and, when the trial merge is clean, publishes a
+`sync/upstream-<sha>` branch for review. Conflicting syncs stay manual: merge
+in a worktree, rebuild with the 25.12.6 SDK, re-run `tests/`, update
+`docs/UPSTREAM-SYNC.md` and `patches/upstream-master/`.
+
 ## Layout
 
 ```
