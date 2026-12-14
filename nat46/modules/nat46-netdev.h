@@ -25,4 +25,8 @@ void nat46_destroy_all(struct net *net);
 void nat64_show_all_configs(struct net *net, struct seq_file *m);
 void nat46_netdev_count_xmit(struct sk_buff *skb, struct net_device *dev);
 void *netdev_nat46_instance(struct net_device *dev);
+/* Find a device by name in @net (optionally restricted to nat46 devices)
+ * and return it with a reference held (dev_get_by_name()-style), or NULL.
+ * The caller must dev_put() the result. */
+struct net_device *nat46_lookup_dev(struct net *net, char *name, int nat46_only);
 

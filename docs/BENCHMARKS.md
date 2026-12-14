@@ -1,0 +1,266 @@
+# Benchmarks — stock vs patched nat46
+
+All measurements were taken on the same GL-MT6000 running OpenWrt 25.12.6 / kernel 6.12.112 with
+MAP-T (`map-wan6_4`). No benchmark was run from this repository; the raw samples live outside the
+repo and are summarised here.
+
+## Method
+
+* **Traffic generator:** `curl` on a LAN workstation.
+  * Download: 4 parallel streams fetching `https://proof.ovh.net/files/10Mb.dat` for a ~15 s window.
+  * Upload: 2 parallel streams `POST`ing a 200 MB payload to `https://speed.cloudflare.com/__up`
+    (window ~12–17 s, until the payload finished).
+* **CPU sampler:** a 1 Hz shell loop on the router reading `date +%s` and `grep '^cpu' /proc/stat`,
+  started 2 s before the window and stopped 2 s after it. The target kernel is built with
+  `CONFIG_HZ=100`.
+* **Metric:** busy jiffies (total − idle − iowait) summed over `cpu0..cpu3`, divided by 100 to obtain
+  core-seconds, then divided by the number of GB (decimal) transferred in the window. This is
+  `core-s/GB`, the CPU cost per unit of work. Lower is better.
+* **A/B (historical runs):** identical script (`bench3.sh`) and router; only the loaded `nat46.ko`
+  changed between the two run sets (run A vs run B; see the labelling note below — run A is not a
+  verified pure-stock measurement). Each direction was measured in its own window; IPv6 (native
+  path) is the control.
+
+## Reported A/B summary
+
+| Flow | Run A throughput | Run B throughput | Run A CPU cost | Run B CPU cost | Δ CPU (B vs A) |
+|---|---|---|---|---|---|
+| IPv4 download (MAP-T, 4× OVH) | ~470 Mbps | ~559 Mbps | ~23.5 core-s/GB | ~16.7 core-s/GB | **−29 %** |
+| IPv4 upload (MAP-T, 2× Cloudflare) | CPU-bound | CPU-bound | ~22.4 core-s/GB | ~14.0 core-s/GB | **−38 %** |
+| IPv6 download (native control) | ~604 Mbps | ~582 Mbps | ~0.6 core-s/GB | ~0.7 core-s/GB | unchanged (noise) |
+| IPv6 upload (native control) | ~267 Mbps | ~188 Mbps | ~0.7 core-s/GB | ~2.1 core-s/GB | unchanged (short window, noisy) |
+
+The headline CPU figures (~23.5 → ~16.7 and ~22.4 → ~14.0) are the operator's summary for these
+two historical run sets. The throughput difference in IPv4 download and the flat IPv6 control are
+consistent with a cheaper translated path in run B; the native path does not change between runs.
+
+> **Labelling note (2026-12-12):** run A/run B above (and in the recomputation below) are the
+historical `bench3` run sets, collected during the GSO bring-up. The former "stock"/"patched"
+labels are withdrawn: the module loaded for run A was **not** a verified pure-stock measurement,
+so run A must not be cited as stock. The verified pure-stock baseline is the single-flow stock
+row in the GSO evolution section below (18.7 core-s/GB); the numbers in these historical tables
+are preserved unchanged.
+
+## Independent recomputation from the raw samples
+
+For transparency, the same raw sample files were reprocessed with a strict cumulative definition
+(all four cores, `HZ=100`, busy = total − idle − iowait, windows from the recorded start/end
+timestamps, decimal GB). Absolute values differ because "core-s/GB" depends on how busy time is
+attributed (peak vs average, iowait handling, exact window edges); the **relative** change is the
+durable signal.
+
+| Flow | Run A Mbps | Run B Mbps | Run A core-s/GB | Run B core-s/GB | Relative Δ (B vs A) |
+|---|---|---|---|---|---|
+| IPv4 download | 469.8 | 559.2 | 26.9 | 19.2 | **−29 %** |
+| IPv4 upload | 246.2 | 200.0 | 26.1 | 15.7 | **−40 %** |
+| IPv6 download | 604.0 | 581.6 | 0.58 | 0.74 | within noise |
+| IPv6 upload | 266.7 | 188.2 | 0.68 | 2.10 | noisy (17 s window) |
+
+Both reductions agree: ≈ −29 % for download and ≈ −38…−40 % for upload (run B vs run A; see the
+labelling note above). The upload throughput number dropped in that particular run because the
+200 MB payload and the remote endpoint limit the window; CPU per GB still fell sharply between
+the two runs, which is the meaningful result within this historical pair.
+
+## GSO evolution — single-flow IPv4 download (P4)
+
+Later runs isolated the GSO patch (004) with a single-flow harness (`singleflow-v4.sh` shape):
+one TCP connection (`curl -4`) for a 12 s window from an unthrottled public Ubuntu ISO mirror,
+5 runs per configuration, the same 1 Hz `/proc/stat` sampler on the router (2 s pre-roll),
+busy time over all cores normalised per decimal GB transferred. Single-flow is deliberate: it
+isolates the per-flow datapath cost and maximises GRO aggregation (stable, long aggregates),
+whereas multi-stream spreads work over cores via RPS/hash and hides the per-superpacket saving.
+IPv4 exercises the MAP-T translation path; native IPv6 does not traverse nat46 and is the control.
+
+On 2026-12-12 the identical harness was also run with the verified pure-stock module loaded
+temporarily (`insmod`), with everything else held identical (`packet_steering=2`, `rx-gro-list
+off`, the fw4 patch present, offloads off; only the loaded `nat46.ko` changed). The stock row
+below is that verified baseline and the reference for the stock → GSO v2 delta.
+
+| Configuration (single TCP IPv4 download, MAP-T 1:1) | Throughput | CPU (mean, % of 1 core) | CPU cost | Δ vs verified stock |
+|---|---|---|---|---|
+| Stock (verified pure, 2026-12-12) | 407 ± 38 Mbps | 95 % ± 14 % | 18.7 ± 1.5 core-s/GB | — (reference) |
+| Baseline P1+P2+P3 (no GSO passthrough) | 722 ± 138 Mbps | 139 % | 15.4 ± 0.7 core-s/GB | −18 % vs stock |
+| GSO v1 (patch 004) | 772 ± 92 Mbps | 95 % | 10.0 ± 0.4 core-s/GB | **−47 %** vs stock (−35 % vs P1+P2+P3) |
+| GSO v2 (final patch 004) | 686 ± 82 Mbps | 85 % | 10.3 ± 0.9 core-s/GB | **−45 %** vs stock (≈ −33 % vs P1+P2+P3) |
+
+GSO v1 and v2 agree within run-to-run noise; both are ≈ one third cheaper per GB than the
+P1+P2+P3 baseline (15.4 → 10.0–10.3 core-s/GB) and clearly cheaper than verified stock
+(18.7 → 10.0 core-s/GB for v1, −47 %; 18.7 → 10.3 core-s/GB for v2, −45 %). Stock → GSO v2
+throughput rose 407 → 686 Mbps (+69 %) in these runs, but throughput follows the remote server
+(see below), so the robust headline remains core-s/GB. Separately, multi-stream IPv4 download
+with the GSO patch measured 870 ± 14 Mbps at 99 % of one core (9.1 core-s/GB). Native IPv6 cost
+was unchanged where measured. For context, 1 s CPU peaks were: stock 140 % (max 172 %),
+P1+P2+P3 197 %, GSO v1 123 %, GSO v2 126 %.
+
+Why the headline is core-s/GB and not Mbps: throughput follows the remote server, peering and
+any rate limiting — its spread is ±138 Mbps on a 722 Mbps baseline mean (19 %), so the P1+P2+P3
+baseline and GSO throughput ranges overlap and no deterministic speed-up is claimed (the
+stock → GSO v2 +69 % Mbps above is an observed run result, not a guaranteed rate). Core-s/GB
+divides the CPU work by the bytes actually moved, so a slower server slows numerator and
+denominator together; its spread stays small (±1.5 on 18.7 stock, ±0.7 on 15.4 baseline,
+±0.4–0.9 on GSO) and both shifts — 18.7 → 10.3 vs stock (−45 %) and 15.4 → ~10.0–10.3 vs
+P1+P2+P3 (−35 %/≈−33 %) — sit well outside run-to-run noise. Mean CPU must be read together
+with throughput: verified stock draws 95 % ± 14 % of one core to move only 407 Mbps, while
+P1+P2+P3 draws 139 % at 722 Mbps, GSO v1 95 % at 772 Mbps and GSO v2 85 % at 686 Mbps — i.e.
+about the same absolute CPU as stock at roughly 1.7–1.9× the throughput, and less than the
+P1+P2+P3 baseline at comparable throughput. One translation per superpacket replaces one per
+segment; it does not merely move work between cores.
+
+The fraglist prerequisite is part of the result, not a footnote. With OpenWrt's default GRO
+fraglist on (`rx-gro-list: on`), forwarded aggregates reach nat46 as `FRAGLIST|TCPVx` and are
+segmented by `validate_xmit_skb()` before xmit, so patch 004 never translates a superpacket and
+the saving collapses to roughly a tenth. With `rx-gro-list off` on the physical RX device,
+classic GRO aggregates (`TCPVx[+ECN]`, `CHECKSUM_PARTIAL`) arrive whole and are translated
+once — that is the configuration behind the v1/v2 rows above. See `docs/GSO-NOTES.md` and
+`scripts/10-nat46-gro-fraglist`.
+
+## Single-pass download — official r5 battery (P5, patch 006)
+
+This section supersedes the provisional 3-run single-pass row previously reported here. The
+numbers below are the official battery run on 2026-12-12 against the definitively installed
+build, `kmod-nat46 -r5` (= P1+P2+P3+P4 GSO + single-pass patch 006), with the method
+unchanged from the GSO rows above: `singleflow-v4.sh` shape, TCP IPv4 download (`curl -4`)
+from an unthrottled public Ubuntu ISO mirror, no rate limiting, 12 s per run, 5 runs per
+download configuration, the router `/proc/stat` sampler at 1 Hz, and core-s/GB computed as
+busy ticks/100 per (decimal) GB transferred. The environment was held fixed
+(`packet_steering=2`, `rx-gro-list off` persistent, the fw4 patch present, offloads off).
+Crucially, the ON/OFF A/B was done in the same session on the same r5 module, toggling only
+the single-pass binding via `/proc/net/nat46/control` (`wan` / `nowan`): the OFF row is the
+identical build with the binding removed, not an older module. The fastpath is download-only
+and excludes GSO superpackets by design, so the single-flow rows measure plain-segment
+download with the IPv6 giro skipped, while superpackets keep the patch-004 xmit behaviour.
+
+| Configuration | Runs | Throughput | CPU (mean, % of 1 core) | 1 s peak | CPU cost | Δ |
+|---|---|---|---|---|---|---|
+| Stock, verified pure, single-flow (reference, same harness) | 5 | 407 ± 38 Mbps | 95 % ± 14 % | 140 % (max 172 %) | 18.7 ± 1.5 core-s/GB | — (reference) |
+| GSO v2, final patch 004, single-flow (previous session, binding n/a) | 5 | 686 ± 82 Mbps | 85 % | 126 % | 10.3 ± 0.9 core-s/GB | −45 % vs stock |
+| r5 single-pass **OFF**, single-flow (same build, binding removed) | 5 | 687 Mbps | 87 % ± 14 % | 131 % (max 162 %) | 10.2 ± 0.9 core-s/GB | −45 % vs stock |
+| r5 single-pass **ON**, single-flow (same build, binding on) | 5 | 773 Mbps | 87 % ± 21 % | 121 % (max 143 %) | **8.9 ± 1.1 core-s/GB** | **−13 % vs OFF (same build)**; −52 % vs stock |
+| r5 single-pass ON, multi-stream (4 connections) | 5 | 873 ± 28 Mbps | 101 % ± 11 % | 140 % (max 153 %) | 9.2 ± 0.7 core-s/GB | — |
+| r5 upload probe (2 connections, Cloudflare) | 3 | ~260 Mbps | 49–56 % | — | 17–20 core-s/GB | n/a (line-limited, see below) |
+
+The same-build A/B is the headline single-pass result: **8.9 ± 1.1 vs 10.2 ± 0.9 core-s/GB,
+−13 %**, toggling only the binding in one session. The OFF row also agrees within noise with
+the earlier GSO v2 row (10.3 ± 0.9 core-s/GB, different session/module), which is the expected
+sanity check: with no binding, r5 should cost what patch 004 alone cost. Against verified
+stock (18.7 ± 1.5) the ON row is −52 %. Read this with the same discipline as the GSO rows:
+throughput follows the remote server, so the 773 vs 687 Mbps ON/OFF difference (and the
+873 Mbps multi-stream figure) sit inside cross-configuration server noise and are **not** a
+deterministic speed claim; core-s/GB is the robust signal because it normalises CPU work to
+the bytes actually moved, even though the ±1.1 / ±0.9 ranges slightly overlap and the mean
+CPU is the same 87 % in both arms of the A/B. The upload probe (~260 Mbps, capped by the
+~300 Mbps line, 49–56 % of one core, 17–20 core-s/GB varying with the server) shows no
+demonstrable upload gain on this line — upload is not accelerated by patch 006 and is
+link-limited here (see Caveats). There is no native-IPv6 control row in this battery: IPv6
+was disabled on the client's LAN, so no comparable native measurement exists for these runs.
+Staged functional checks for this build (clean bind/unbind, traffic/DNS/DF ping, ICMP
+time-exceeded traceroute, 12 bind/unbind cycles under 6 parallel downloads with no
+warning/oops) are listed in `docs/SINGLE-PASS.md`; the remaining robustness items are in
+`docs/ROBUSTNESS-TODO.md`.
+
+## Caveats
+
+* **Different servers/directions:** download used OVH, upload used Cloudflare. Throughput numbers
+  depend on remote load, peering, TCP congestion state and Cloudflare rate limiting (429 responses
+  were observed in earlier runs). Mbps is therefore **indicative only**.
+* **Short windows:** 12–17 s samples give limited statistical power; single-run A/B is not a formal
+  benchmark. CPU-s/GB is much more stable than Mbps because it normalises to the work actually done.
+* **Control path:** native IPv6 bypasses nat46. Its unchanged cost confirms the measurement setup is
+  not simply reporting a general system speed-up.
+* **Companion firewall change:** the fw4 template was patched to exclude `map-wan6_4` from the
+  flowtable (`iifname != "map-wan6_4" oifname != "map-wan6_4" flow offload @ft;`). This does **not**
+  make nat46 faster; it prevents IPv4/MAP-T flows from being learned by the flowtable (offload marks
+  on translated traffic went from 2/3 to 0/0) and removes a known mismatch risk. Native IPv6
+  hardware offload remained active. The snippet is in `scripts/patch-fw4-ruleset.sh` and the
+  anti-revert check in `scripts/check-snapshot.sh`.
+* **Pre-existing limitation:** a ping with IPv4 fragments showed 100 % packet loss **identically on
+  stock and patched** — a pre-existing behaviour, not a regression introduced by these patches.
+* **GRO/GSO and the fraglist discovery:** patch 004 declares minimal GSO features and translates
+  eligible TCP superpackets once, but the passthrough only triggers when GRO fraglist is off on
+  the physical RX device. OpenWrt enables fraglist GRO by default (local patch
+  `600-net-enable-fraglist-GRO-by-default`); with it on, forwarded traffic arrives as
+  `FRAGLIST|TCPVx` with the payload in `frag_list`, `net_gso_ok()` fails for the nat46 feature
+  mask, and `validate_xmit_skb()` segments before `nat46_netdev_xmit()` — the module then sees
+  only single segments and logs neither passthrough nor fallback. `ethtool -K <rx-dev>
+  rx-gro-list off` (persisted by `scripts/10-nat46-gro-fraglist`) restores classic GRO
+  aggregates that patch 004 translates once. Fraglist superpackets are not translatable in
+  place (each `frag_list` member carries its own IP header) and are deliberately not declared.
+  The trade-off is real: `rx-gro-list off` also drops the fraglist benefit for other forwarded
+  traffic on the same physical device, so the non-MAP impact should be measured before making
+  the toggle permanent on a shared device. Full analysis: `docs/GSO-NOTES.md`.
+* **Single-pass scope:** patch 006 accelerates download only and only for plain non-GSO
+  TCP/UDP in the MAP domain; GSO superpackets, ICMPv6, fragments, out-of-domain and
+  router-local traffic fall back to the stock/P4 paths, and upload is unchanged by
+  construction (it must translate after SNAT). The 8.9 core-s/GB ON row is therefore a
+  download-only result (5 runs, with the same-build OFF A/B at 10.2 ± 0.9 core-s/GB; see the
+  P5 section above); the robustness items that could change its interpretation
+  (external-source port-forward, soak, RPS, ICMPv6 errors, fragments, end-to-end
+  DNAT/MAC/DNS validation, IPv6-on-LAN) are tracked in `docs/ROBUSTNESS-TODO.md`.
+* **Line limits:** the test line is 1 Gbps down / 300 Mbps up. Download is server-limited in
+  these runs (hence overlapping Mbps ranges, inside the noise between configurations);
+  core-s/GB remains the robust metric. Upload is link-limited at ~300 Mbps: in the official
+  r5 battery the 2-connection Cloudflare probe measured ~260 Mbps at 49–56 % of one core
+  (17–20 core-s/GB over 3 runs, varying with the server), so no upload CPU saving — from GSO
+  passthrough or otherwise — can be quantified or claimed on this line, only the mechanism
+  (aggregates now crossing the MAP device whole, in both directions by the same eligibility
+  rules) is documented. Symmetric links would be needed to measure the upload gain.
+* **Scope of the official runs:** download shapes (single-flow ON/OFF A/B plus a 4-stream
+  run) and a 2-connection upload probe, TCP bulk only; no native-IPv6 control was measured
+  in this battery (IPv6 disabled on the client's LAN). The v4→v6 direction shares the
+  eligibility and seed logic but was not benchmarked single-flow; fragments, ICMP errors
+  and UDP keep the historical per-segment paths (with the linearisation guards patch 004 adds
+  for `NETIF_F_SG`). Bulk throughput runs do not prove DF/PMTU, mixed port-forward or
+  offloads-off correctness — those functional gates remain listed in `docs/GSO-NOTES.md`.
+
+
+## 2026-12-12: paired A/B at line rate (patch 007)
+
+The block-ordered batteries were not conclusive: in every one the last block won, whatever the
+variant, because of a monotonic time trend. The valid comparison toggles the fastpath **within
+the same build**, every run, alternating the order.
+
+* Traffic: 8 parallel HTTP streams to an Ookla server (`/download?size=2G`), ~880 Mbps aggregate
+  and ~960 Mbps in the full windows; single server, same client.
+* Measurement: 1 s sampler on the router (`/proc/stat` + `eth1` rx_bytes); core-s/GB computed
+  only over the intervals with `eth1` RX > 500 Mbps, so no clock alignment is needed.
+* Design: same module, `wan`/`nowan` binding toggled every run, order alternated; 6+6 pairs on
+  the 007 build and 6 on the P5-only build.
+
+| Build | ON | OFF | Delta (95 % CI) | t | Effect |
+|---|---|---|---|---|---|
+| 007 (P5+P6) | 8.76 | 9.33 | -0.57 +- 0.26 | -4.8 | **-6.1 %** |
+| P5 only | 9.28 | 9.17 | +0.11 +- 0.25 | +1.1 | +1.2 % (ns) |
+
+For reference, the confounded block runs were: CLI single run per config 12.93 (r4) / 12.43 (r5) /
+11.61 (007); 4-stream blocks 11.40 (007) / 11.13 (r5) / 10.67 (r4). The CLI also hit a per-client
+rate limit after ~18 tests, which is why the paired 8-stream test is the one used.
+
+Reproduction: `scripts/bench-paired.sh`, `scripts/sampler-v2.sh`, `scripts/parse-core-s.py`.
+
+### Rejected: patch 008 micro bundle
+
+Five per-packet micro-optimisations (per-CPU IP ID; instance resolved once in the wrapper
+instead of a second lookup with a nested RCU section; removal of the no-op `skb_dst_drop`;
+`hop_limit` instead of a 40-byte `struct ipv6hdr` copy; inline TX counters) were built as
+`r7` and tested with a paired **module-swap** A/B (8 streams, ~960 Mbps, 14 pairs):
+r7 - r6 = -0.09 core-s/GB (sd 0.76, t = -0.4), i.e. no effect. The first block looked like
+-5 %, the second +5 %, so the ranking inverted with time. Not adopted: the per-packet header
+cost is already below the session noise, and the remaining cost is per byte. `core-s/GB` also
+depends on the achieved throughput (a lower rate means smaller GRO aggregates and more CPU per
+byte), so the block means were re-checked with a fixed-rate test (5 streams, `--limit-rate 20M`,
+6 pairs, runs at >=750 Mbps only): r7 - r6 = 0.00 +- 0.28 (t = 0). The earlier -5 % / +5 %
+blocks were rate and batch artifacts, not a module effect.
+
+
+## Reproducing the measurement
+
+`scripts/bench.sh` and `scripts/sampler.sh` are copied from the measurement rig; point them at your
+own router and endpoints, use the same window length for both variants, and compute core-s/GB from
+`/proc/stat` deltas with the kernel's actual `CONFIG_HZ`. Do not compare numbers from different
+endpoints or different window lengths.
+
+For the GSO single-flow rows, reproduce the same shape: start the `/proc/stat` sampler on the
+router, wait ~2 s of pre-roll, run one `curl -4` TCP download for ~12 s from an unthrottled
+source, stop the sampler ~2 s later, and repeat 5 times per variant (only the loaded `nat46.ko`
+and the `rx-gro-list` setting change). Report core-s/GB as the headline, with Mbps and mean CPU
+as context only.

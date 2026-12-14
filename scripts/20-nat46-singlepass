@@ -1,0 +1,53 @@
+#!/bin/sh
+# 20-nat46-singlepass - enable the nat46 single-pass fastpath (patch 006)
+# when the MAP-T interface (wan6_4) comes up, disable it when it goes down.
+#
+# Install on the router as /etc/hotplug.d/iface/20-nat46-singlepass (chmod +x).
+# Requires the nat46 module built with patch 006 and the map-wan6_4 device
+# created by netifd (proto map). Without /proc/net/nat46/control or without
+# the device, it does nothing. See docs/SINGLE-PASS.md.
+
+CTRL=/proc/net/nat46/control
+MAPDEV=map-wan6_4
+UNDERLAY=eth1.101
+TAG=nat46-singlepass
+
+log() {
+	command -v logger >/dev/null 2>&1 && logger -t "$TAG" "$1" || echo "$TAG: $1" >&2
+}
+
+case "${ACTION:-}" in
+	ifup|add|change|up) ;;
+	ifdown|remove|down) ;;
+	*) exit 0 ;;
+esac
+
+# In iface events: INTERFACE=wan6_4 (logical name), DEVICE=map-wan6_4 (L3 dev).
+case "${INTERFACE:-}:${DEVICE:-}" in
+	wan6_4*|*:wan6_4*|*map-wan6_4*) ;;
+	*) exit 0 ;;
+esac
+
+[ -e "$CTRL" ] || exit 0
+
+case "${ACTION:-}" in
+	ifdown|remove|down)
+		echo "nowan $MAPDEV" > "$CTRL" 2>/dev/null && log "unbind $MAPDEV (ACTION=$ACTION)"
+		;;
+	*)
+		# requires netifd to have created the device already
+		for i in 1 2 3 4 5; do
+			grep -q " $MAPDEV" "$CTRL" 2>/dev/null && break
+			sleep 1
+		done
+		# idempotent rebind: drop any old binding, then set the new one
+		echo "nowan $MAPDEV" > "$CTRL" 2>/dev/null
+		if echo "wan $MAPDEV $UNDERLAY" > "$CTRL" 2>/dev/null; then
+			log "bind $MAPDEV <- $UNDERLAY (ACTION=$ACTION)"
+		else
+			log "ERROR bind $MAPDEV <- $UNDERLAY failed (ACTION=$ACTION)"
+		fi
+		;;
+esac
+
+exit 0

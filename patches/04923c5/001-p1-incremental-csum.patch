@@ -1,0 +1,226 @@
+diff --git a/nat46/modules/nat46-core.c b/nat46/modules/nat46-core.c
+index 3fc82e7..f7f6f45 100644
+--- a/nat46/modules/nat46-core.c
++++ b/nat46/modules/nat46-core.c
+@@ -856,6 +856,58 @@ static __sum16 csum_ipv6_unmagic(nat46_instance_t *nat46, const struct in6_addr
+   return csum;
+ }
+ 
++/* Undo the IPv4 pseudoheader contribution (v4 -> v6), using the same
++ * csum16_upd() sign/byte-order convention as csum_ipv6_unmagic():
++ * 2+2 address words, 1 proto word, 2 upper-layer length words.
++ */
++static __sum16 csum_ipv4_unmagic(__be32 saddr, __be32 daddr, u32 len,
++                                 unsigned char proto, __sum16 csum) {
++  const u16 *pdata;
++  u16 len0, len1;
++
++  pdata = (const u16 *)&saddr;
++  csum = csum16_upd(csum, *pdata++, 0);
++  csum = csum16_upd(csum, *pdata++, 0);
++  pdata = (const u16 *)&daddr;
++  csum = csum16_upd(csum, *pdata++, 0);
++  csum = csum16_upd(csum, *pdata++, 0);
++
++  csum = csum16_upd(csum, htons(proto), 0);
++  len1 = htons( (len >> 16) & 0xffff );
++  len0 = htons(len & 0xffff);
++  csum = csum16_upd(csum, len1, 0);
++  csum = csum16_upd(csum, len0, 0);
++  return csum;
++}
++
++/* Add the IPv6 pseudoheader contribution (v4 -> v6), mirror image of
++ * csum_ipv6_unmagic(): 8+8 address words, 1 next-header word, 2 length
++ * words. RFC 8200 8.1: next header here is the L4 protocol (6/17/58),
++ * NOT 44 when an IPv6 Fragment header is present.
++ */
++static __sum16 csum_ipv6_remagic(const struct in6_addr *saddr,
++                                 const struct in6_addr *daddr, __u32 len,
++                                 unsigned short proto, __sum16 csum) {
++  const u16 *pdata;
++  int i;
++  u16 len0, len1;
++
++  pdata = (const u16 *)saddr;
++  for(i=0;i<8;i++) {
++    csum = csum16_upd(csum, 0, *pdata++);
++  }
++  pdata = (const u16 *)daddr;
++  for(i=0;i<8;i++) {
++    csum = csum16_upd(csum, 0, *pdata++);
++  }
++  csum = csum16_upd(csum, 0, htons(proto));
++  len1 = htons( (len >> 16) & 0xffff );
++  len0 = htons(len & 0xffff);
++  csum = csum16_upd(csum, 0, len1);
++  csum = csum16_upd(csum, 0, len0);
++  return csum;
++}
++
+ /* Update ICMPv6 type/code with incremental checksum adjustment */
+ static void update_icmp6_type_code(nat46_instance_t *nat46, struct icmp6hdr *icmp6h, u8 type, u8 code) {
+   u16 old_tc = *((u16 *)icmp6h);
+@@ -1517,7 +1569,7 @@ static uint16_t nat46_fixup_icmp_dest_unreach(nat46_instance_t *nat46, struct ip
+ /* Fixup ICMP->ICMP6 before IP header translation, according to http://tools.ietf.org/html/rfc6145 */
+ 
+ static uint16_t nat46_fixup_icmp(nat46_instance_t *nat46, struct iphdr *iph, struct sk_buff *old_skb) {
+-  struct icmphdr *icmph = (struct icmphdr *)(iph+1);
++  struct icmphdr *icmph = (struct icmphdr *)(((u8 *)iph) + (iph->ihl << 2));
+   uint16_t ret = 0;
+ 
+   iph->protocol = NEXTHDR_ICMP;
+@@ -1759,58 +1811,79 @@ done:
+ 
+ 
+ 
+-static void ip6_update_csum(struct sk_buff * skb, struct ipv6hdr * ip6hdr, int do_atomic_frag)
++/* Incrementally swap the IPv4 pseudoheader for the IPv6 one in the L4
++ * checksum. The L4 header and payload bytes are untouched by the v4->v6
++ * path, so no csum_partial() over the payload is needed. v4saddr/v4daddr
++ * come from old_skb: new_skb already carries the translated IPv6 header.
++ */
++static void ip6_update_csum(struct sk_buff * skb, struct ipv6hdr * ip6hdr, int do_atomic_frag,
++                            __be32 v4saddr, __be32 v4daddr)
+ {
+-  u32 sum1=0;
+-  u16 sum2=0;
+-  __sum16 oldsum = 0;
++  u32 ul_len = ntohs(ip6hdr->payload_len) - (do_atomic_frag ? 8 : 0);
++  /* At this point ip6hdr->nexthdr is still the L4 protocol; the caller
++   * writes NEXTHDR_FRAGMENT only after we return. That is also the value
++   * required in the IPv6 pseudoheader (RFC 8200 8.1), even with a
++   * fragment header present. */
+ 
+   switch (ip6hdr->nexthdr) {
+     case IPPROTO_TCP: {
+       struct tcphdr *th = tcp_hdr(skb);
+-      unsigned tcplen = 0;
++      __sum16 newsum;
+ 
+-      oldsum = th->check;
+-      tcplen = ntohs(ip6hdr->payload_len) - (do_atomic_frag?8:0); /* TCP header + payload */
+-      th->check = 0;
+-      sum1 = csum_partial((char*)th, tcplen, 0); /* calculate checksum for TCP hdr+payload */
+-      sum2 = csum_ipv6_magic(&ip6hdr->saddr, &ip6hdr->daddr, tcplen, ip6hdr->nexthdr, sum1); /* add pseudoheader */
+-      th->check = sum2;
++      /* IPv4 TCP has a pseudoheader: remove it, then add the IPv6 one */
++      newsum = csum_ipv4_unmagic(v4saddr, v4daddr, ul_len, ip6hdr->nexthdr, th->check);
++      newsum = csum_ipv6_remagic(&ip6hdr->saddr, &ip6hdr->daddr, ul_len, ip6hdr->nexthdr, newsum);
++      if (newsum == 0) newsum = 0xffff; /* one's-complement negative zero */
++      th->check = newsum;
+       break;
+       }
+     case IPPROTO_UDP: {
+       struct udphdr *udp = udp_hdr(skb);
+-      unsigned udplen = ntohs(ip6hdr->payload_len) - (do_atomic_frag?8:0); /* UDP hdr + payload */
++      __sum16 newsum;
+ 
+-      if ((udp->check == 0) && zero_csum_pass) {
+-        /* zero checksum and the config to pass it is set - do nothing with it */
++      /* In IPv4 both 0x0000 and 0xffff mean "no checksum": neither
++       * carries a pseudoheader sum that could be adjusted incrementally. */
++      if (udp->check == 0 || udp->check == 0xffff) {
++        if (zero_csum_pass && udp->check == 0) {
++          /* same as before: let the zero checksum through unchanged */
++          break;
++        }
++        /* Guard the full recomputation: ul_len comes from the untrusted
++         * IPv6 payload_len and must not drive csum_partial() past the skb. */
++        if (ul_len < sizeof(*udp) ||
++            (u8 *)udp + ul_len > skb_tail_pointer(skb)) {
++          udp->check = 0xffff;
++          break;
++        }
++        udp->check = 0;
++        newsum = csum_ipv6_magic(&ip6hdr->saddr, &ip6hdr->daddr, ul_len,
++                                 ip6hdr->nexthdr,
++                                 csum_partial((char *)udp, ul_len, 0));
++        if (newsum == 0) newsum = 0xffff; /* RFC 8200 8.1 */
++        udp->check = newsum;
+         break;
+       }
+ 
+-      oldsum = udp->check;
+-      udp->check = 0;
+-
+-      sum1 = csum_partial((char*)udp, udplen, 0); /* calculate checksum for UDP hdr+payload */
+-      sum2 = csum_ipv6_magic(&ip6hdr->saddr, &ip6hdr->daddr, udplen, ip6hdr->nexthdr, sum1); /* add pseudoheader */
+-
+-      udp->check = sum2;
+-
++      newsum = csum_ipv4_unmagic(v4saddr, v4daddr, ul_len, ip6hdr->nexthdr, udp->check);
++      newsum = csum_ipv6_remagic(&ip6hdr->saddr, &ip6hdr->daddr, ul_len, ip6hdr->nexthdr, newsum);
++      if (newsum == 0) newsum = 0xffff; /* zero UDP checksum is illegal in IPv6 */
++      udp->check = newsum;
+       break;
+       }
+     case NEXTHDR_ICMP: {
+       struct icmp6hdr *icmp6h = icmp6_hdr(skb);
+-      unsigned icmp6len = 0;
++      __sum16 newsum;
++
+       if (do_atomic_frag) {
++        /* unchanged behaviour: no ICMP checksum work for atomic frags */
+         break;
+       }
+-      icmp6len = ntohs(ip6hdr->payload_len) - (do_atomic_frag?8:0); /* ICMP header + payload */
+-      icmp6h->icmp6_cksum = 0;
+-      sum1 = csum_partial((char*)icmp6h, icmp6len, 0); /* calculate checksum for TCP hdr+payload */
+-      sum2 = csum_ipv6_magic(&ip6hdr->saddr, &ip6hdr->daddr, icmp6len, ip6hdr->nexthdr, sum1); /* add pseudoheader */
+-      icmp6h->icmp6_cksum = sum2;
++      /* IPv4 ICMP has NO pseudoheader - only add the IPv6 one. */
++      newsum = csum_ipv6_remagic(&ip6hdr->saddr, &ip6hdr->daddr, ul_len, ip6hdr->nexthdr, icmp6h->icmp6_cksum);
++      icmp6h->icmp6_cksum = newsum;
+       break;
+       }
+-    }
++  }
+ }
+ 
+ static int ip4_input_not_interested(nat46_instance_t *nat46, struct iphdr *iph, struct sk_buff *old_skb) {
+@@ -1923,10 +1996,32 @@ int nat46_ipv4_input(struct sk_buff *old_skb) {
+ 	having_l4 = 1;
+ 	break;
+ 	}
+-      case IPPROTO_ICMP:
++      case IPPROTO_ICMP: {
++	struct icmphdr *icmph = (struct icmphdr *)(((u8 *)hdr4) + (hdr4->ihl << 2));
++	u16 old_icmp_words[4];
++	int i;
++
++	/* nat46_fixup_icmp() edits the ICMP header in place but leaves the
++	 * checksum alone. Snapshot every word it can touch (type/code,
++	 * pointer, MTU) and fold the delta into the checksum now, so the
++	 * pseudoheader swap in ip6_update_csum() starts from a consistent
++	 * checksum (the embedded packet is NOT rewritten in this
++	 * direction). Word 1 is the checksum itself and is skipped. */
++	old_icmp_words[0] = ((u16 *)icmph)[0];
++	old_icmp_words[1] = ((u16 *)icmph)[1];
++	old_icmp_words[2] = ((u16 *)icmph)[2];
++	old_icmp_words[3] = ((u16 *)icmph)[3];
++
+ 	sport = dport = nat46_fixup_icmp(nat46, hdr4, old_skb);
++
++	for (i = 0; i < 4; i++) {
++	  if (i == 1)
++	    continue;
++	  icmph->checksum = csum16_upd(icmph->checksum, old_icmp_words[i], ((u16 *)icmph)[i]);
++	}
+ 	having_l4 = 1;
+ 	break;
++	}
+       default:
+ 	break;
+     }
+@@ -1990,7 +2085,9 @@ int nat46_ipv4_input(struct sk_buff *old_skb) {
+     fh->nexthdr = hdr4->protocol;
+     fh->identification = htonl(ntohs(hdr4->id));
+   }
+-  ip6_update_csum(new_skb, hdr6, add_frag_header);
++  /* Non-first fragments carry no L4 header: nothing to translate there. */
++  if (check_for_l4)
++    ip6_update_csum(new_skb, hdr6, add_frag_header, hdr4->saddr, hdr4->daddr);
+ 
+   hdr6->nexthdr = add_frag_header ? NEXTHDR_FRAGMENT : hdr4->protocol;
+ 

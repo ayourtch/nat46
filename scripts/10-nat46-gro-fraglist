@@ -1,0 +1,56 @@
+#!/bin/sh
+# 10-nat46-gro-fraglist — turn rx-gro-list (GRO fraglist) off on the devices
+# carrying MAP-T traffic, a prerequisite of the nat46 GSO passthrough (patch 004).
+#
+# Install on the router as /etc/hotplug.d/iface/10-nat46-gro-fraglist (chmod +x).
+#
+# Why: OpenWrt enables rx-gro-list by default (local patch
+# 600-net-enable-fraglist-GRO-by-default) because it helps generic forwarded
+# traffic. With MAP-T, however, forwarded traffic is aggregated as
+# gso_type FRAGLIST|TCPVx with the payload in frag_list: such a superpacket
+# cannot be translated in place by nat46, and validate_xmit_skb() segments
+# it before xmit, so the GSO passthrough never triggers. With rx-gro-list
+# off the aggregates are classic GRO (TCPVx[+ECN], CHECKSUM_PARTIAL) and
+# patch 004 translates each one once. Known trade-off: the fraglist GRO
+# benefit is lost for other forwarded traffic on the same devices; measure
+# before making this permanent on a shared device. See docs/GSO-NOTES.md.
+#
+# Idempotent; no-op when ethtool is missing (best-effort persistence).
+# Outcome logged via logger (tag nat46-gro-fraglist).
+
+TAG="nat46-gro-fraglist"
+DEVS="eth1 lan1 lan2 lan3 lan4 lan5 phy0-ap0 phy1-ap0"
+
+log() {
+	if command -v logger >/dev/null 2>&1; then
+		logger -t "$TAG" "$1" 2>/dev/null || true
+	else
+		echo "$TAG: $1" >&2
+	fi
+}
+
+# Interface up/change events only.
+case "$ACTION" in
+	ifup|add|change|up) ;;
+	*) exit 0 ;;
+esac
+
+if ! command -v ethtool >/dev/null 2>&1; then
+	log "ethtool missing, rx-gro-list untouched (ACTION=$ACTION DEVICE=${DEVICE:-})"
+	exit 0
+fi
+
+for d in $DEVS; do
+	[ -e "/sys/class/net/$d" ] || continue
+	cur=$(ethtool -k "$d" 2>/dev/null | awk '$1 == "rx-gro-list:" { print $2; exit }')
+	[ "$cur" = "off" ] && continue
+	if ethtool -K "$d" rx-gro-list off >/dev/null 2>&1; then
+		now=$(ethtool -k "$d" 2>/dev/null | awk '$1 == "rx-gro-list:" { print $2; exit }')
+		[ "$now" = "off" ] && log "$d: rx-gro-list off (ACTION=$ACTION DEVICE=${DEVICE:-})" \
+			|| log "$d: WARNING rx-gro-list still '$now' (ACTION=$ACTION DEVICE=${DEVICE:-})"
+	else
+		log "$d: ERROR ethtool -K rx-gro-list off failed (ACTION=$ACTION DEVICE=${DEVICE:-})"
+	fi
+done
+
+exit 0
