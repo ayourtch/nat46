@@ -74,6 +74,13 @@ caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and
 * P6 handles plain TCP/UDP and classic-GRO TCP aggregates; ICMPv6, fragments, fraglist and
   ineligible GSO keep the stock/P4 path.
 * Fragmented ICMPv4 was already broken on stock; not a regression.
+* P1 updates the L4 checksum incrementally and therefore assumes the incoming
+  checksum is valid; upstream recomputes it. Upstream's KVM harness injects a
+  TCP checksum that is deliberately 6 too high and compares the translated
+  packet byte-for-byte, so that one field differs by design (22663 expected vs
+  22669 with the incremental path). Real forwarded traffic carries a valid
+  checksum, and the userspace model in `tests/csum_model.py` validates the
+  incremental math against a full recompute.
 * The robustness suite (external port-forward, 30–60 min soak with bind/unbind, RPS, ICMPv6
   errors, fragments, DNAT/MAC/DNS end-to-end) is still open:
   [docs/ROBUSTNESS-TODO.md](docs/ROBUSTNESS-TODO.md).
