@@ -108,9 +108,11 @@ static void netdev_nat46_set_instance(struct net_device *dev, nat46_instance_t *
 	nat46_instance_t **slot = netdev_nat46_instance_slot(dev);
 	nat46_instance_t *old = nat46_swap_instance(slot, new_nat46);
 
-	/* Wait for in-flight datapath readers of the old instance before
-	 * dropping the slot's reference. They hold rcu_read_lock(), not a
-	 * refcount, so this is what keeps the object alive for them. */
+	/* The pointer is replaced first (nat46_swap_instance), so the slot
+	 * never points at freed memory. Then wait for in-flight datapath
+	 * readers of the old instance before dropping the slot's reference:
+	 * they hold rcu_read_lock(), not a refcount, so this is what keeps
+	 * the object alive for them (upstream 1647445, in RCU form). */
 	if (old) {
 		synchronize_rcu();
 		release_nat46_instance(old);
@@ -360,9 +362,12 @@ int nat46_insert(struct net *net, char *devname, char *buf) {
 			return -1;
 		nat46_instance_t *nat46_new = alloc_nat46_instance(nat46->npairs+1, nat46, 0, 1, -1);
 		if(nat46_new) {
-			/* Configure the private copy before publishing it, so the
-			 * RCU datapath sees either the old rules or a complete
-			 * new rule, never a half-parsed one. */
+			/* Parse the new rule into the private copy before the
+			 * packet path can see it, and publish it only if the
+			 * whole rule was accepted (upstream 9d951fc). On
+			 * failure the copy is released and the live instance
+			 * is unchanged, so the RCU datapath sees either the
+			 * old rules or a complete new rule, never a partial one. */
 			ret = nat46_set_ipair_config(nat46_new, 0, buf, strlen(buf));
 			if (0 == ret)
 				netdev_nat46_set_instance(dev, nat46_new);
@@ -385,7 +390,9 @@ int nat46_configure(struct net *net, char *devname, char *buf) {
 			return -1;
 		/* Copy-on-write: nat46_set_config() edits rules in place, which
 		 * an RCU reader could observe half-updated. Build and publish a
-		 * complete replacement instead. */
+		 * complete replacement instead, only if the whole update parsed
+		 * (upstream 9d951fc); a rejected update leaves the live rules
+		 * unchanged. */
 		nat46_instance_t *nat46_new = alloc_nat46_instance(nat46->npairs, nat46, 0, 0, -1);
 		if(nat46_new) {
 			ret = nat46_set_config(nat46_new, buf, strlen(buf));
@@ -453,8 +460,13 @@ void nat64_show_all_configs(struct net *net, struct seq_file *m) {
 	rcu_read_lock();
 	dev = first_net_device(net);
 	while (dev) {
-		/* The RCU lookup stays valid while we format the instance;
-		 * GFP_ATOMIC because sleeping inside RCU is illegal. */
+		/* Hold the instance alive while formatting: a concurrent
+		 * config, insert, remove or del can replace or clear it
+		 * (upstream 14efd84 holds a refcount; here the enclosing
+		 * rcu_read_lock() plus synchronize_rcu() in
+		 * netdev_nat46_set_instance() provide the same guarantee).
+		 * Devices with no valid instance (e.g. being deleted) are
+		 * skipped. GFP_ATOMIC because sleeping inside RCU is illegal. */
 		nat46_instance_t *nat46 = is_nat46(dev) ? nat46_get_instance_rcu(dev) : NULL;
 		if(nat46) {
 			int ipair = -1;
@@ -472,6 +484,7 @@ void nat64_show_all_configs(struct net *net, struct seq_file *m) {
 				seq_printf(m,"\n");
 				kfree(buf);
 			}
+			/* No reference was taken (RCU lookup): nothing to release. */
 		}
 		dev = next_net_device(dev);
 	}

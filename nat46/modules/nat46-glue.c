@@ -54,7 +54,12 @@ nat46_instance_t *alloc_nat46_instance(int npairs, nat46_instance_t *old, int fr
  * instance. The caller must synchronize_rcu() and then drop the slot's
  * reference with release_nat46_instance(). Reading the pointer *inside*
  * the lock closes the race described in upstream PR #89 (the old code read
- * it before taking the lock, so a concurrent replace could free it first). */
+ * it before taking the lock, so a concurrent replace could free it first).
+ * The release happens in the caller, after the lock is dropped, because
+ * release_nat46_instance() takes ref_lock itself; the pointer is replaced
+ * first, so the slot never points at freed memory (upstream 1647445,
+ * here in RCU form: RCU readers are covered by the caller's
+ * synchronize_rcu() instead of a refcount). */
 nat46_instance_t *nat46_swap_instance(nat46_instance_t **slot, nat46_instance_t *new_nat46) {
   nat46_instance_t *old;
 
@@ -74,7 +79,9 @@ nat46_instance_t *nat46_get_instance_rcu(struct net_device *dev) {
 }
 
 /* Control-path lookup: the reference is taken under ref_lock, in the same
- * critical section as the pointer read, so it cannot point at freed memory. */
+ * critical section as the pointer read, so it cannot point at freed memory.
+ * (Upstream 1647445/14efd84 form: get_nat46_instance{,_dev}(); here one
+ * device-based lookup serves both control paths and the config dump.) */
 nat46_instance_t *nat46_get_instance_ref(struct net_device *dev) {
   nat46_instance_t *nat46;
 

@@ -86,9 +86,11 @@ int nat46_get_ipair_config(nat46_instance_t *nat46, int ipair, char *buf, int co
 int nat46_get_config(nat46_instance_t *nat46, char *buf, int count);
 
 char *get_next_arg(char **ptail);
-/* Datapath: call with rcu_read_lock() held; no reference is taken. */
+/* Datapath: call with rcu_read_lock() held; no reference is taken.
+ * (Replaces upstream get_nat46_instance() from 1647445.) */
 nat46_instance_t *nat46_get_instance_rcu(struct net_device *dev);
-/* Control path: returns the instance with a reference held. */
+/* Control path: returns the instance with a reference held.
+ * (Replaces upstream get_nat46_instance_dev() from 14efd84.) */
 nat46_instance_t *nat46_get_instance_ref(struct net_device *dev);
 
 nat46_instance_t *alloc_nat46_instance(int npairs, nat46_instance_t *old, int from_ipair, int to_ipair, int remove_ipair);
