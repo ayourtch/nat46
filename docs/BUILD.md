@@ -64,8 +64,9 @@ and fails with `Error opening terminal: unknown`.
 ## 3. Package source and patches
 
 The OpenWrt `kmod-nat46` Makefile pins the source to `04923c51` from `ayourtch/nat46`.
-The current source for this fork is **upstream master `bcbd3e3` + merge (fork commit
-`b750caab3a2d2d330917cf257ba5a2ae89c94ee2`)** — see `docs/UPSTREAM-SYNC.md`. Preferred build:
+The current source for this fork is **upstream master `14efd84` + merges (fork commit
+`51e27add941b61f7ea6a8bc4d8e8bd9b2fc7809e`, re-syncing `b750caa`)** — see
+`docs/UPSTREAM-SYNC.md`. Preferred build:
 pin the fork in the Makefile instead of re-applying patches:
 
 ```sh
@@ -77,15 +78,17 @@ curl -fsSL -o "$WORK/sdk/package/kernel/nat46/Makefile" \
 ```make
 PKG_SOURCE_URL:=https://github.com/tosomax/nat46.git
 PKG_SOURCE_PROTO:=git
-PKG_SOURCE_VERSION:=b750caab3a2d2d330917cf257ba5a2ae89c94ee2
-PKG_SOURCE_DATE:=2026.12.13
+PKG_SOURCE_VERSION:=51e27add941b61f7ea6a8bc4d8e8bd9b2fc7809e
+PKG_SOURCE_DATE:=2026.12.14
 PKG_MIRROR_HASH:=skip
-PKG_RELEASE:=8
+PKG_RELEASE:=9
 ```
 
 * `PKG_MIRROR_HASH:=skip` is required; without it the download fails with
   `Cannot find appropriate hash command`.
-* `PKG_RELEASE:=8` must be set **before** the `$(eval $(call KernelPackage,nat46))` line.
+* `PKG_RELEASE:=9` must be set **before** the `$(eval $(call KernelPackage,nat46))` line.
+  (The `-r9` package has not been built yet; the artifact installed on the router
+  is still `-r8` at `b750caa`.)
 * Remove any residual patches in `$WORK/sdk/package/kernel/nat46/patches/`: the pinned
   fork source already has the upstream fixes and all performance patches merged.
 
@@ -100,7 +103,7 @@ Stock build (no patches, for comparison): `./run-in-sdk.sh make -j4 package/kern
 with the unmodified OpenWrt Makefile. Note: the compile also builds the whole
 `package/kernel/linux` dependency (the slow part, ~3 min on 12 cores). The stock `.apk`
 produced with `-r1` is byte-identical to the package installed on the validated device;
-the fork-pinned merge build is `-r8`.
+the fork-pinned merge build is `-r9` (not built yet; `-r8`/`b750caa` remains installed).
 
 Legacy alternative (pre-merge base): `scripts/build-patched.sh` copies
 `patches/04923c5/00*.patch` (001–004, 006, 007, unchanged) into
@@ -114,8 +117,8 @@ Useful sanity checks before building — verify the patches still apply on fresh
 # Consolidated patch vs current upstream base
 git clone https://github.com/ayourtch/nat46.git /tmp/nat46-applycheck
 cd /tmp/nat46-applycheck
-git checkout -q bcbd3e3df42cee2caf1e98aad844f0203e90d896
-git apply --check /path/to/this-repo/patches/upstream-master/bcbd3e3-perf.patch
+git checkout -q 14efd846c7821a394a563c6df4ce18ae984d1144
+git apply --check /path/to/this-repo/patches/upstream-master/14efd84-perf.patch
 
 # Legacy series vs the OpenWrt 25.12.6 pin
 git checkout -q 04923c51039e8ca270c6f1dde3f04f3b36958089
@@ -131,7 +134,7 @@ Expected metadata (`modinfo` on the built module / `apk adbdump` on the package)
 | `uname -r` / kernel release | `6.12.112` |
 | `modinfo -F vermagic` | `6.12.112 SMP mod_unload aarch64` |
 | `modinfo -F depends` | `nf_defrag_ipv6` |
-| apk name/version | `kmod-nat46-6.12.112.2026.12.13~b750caab-r8` (merge build; historical r6: `~04923c51-r6`) |
+| apk name/version | `kmod-nat46-6.12.112.2026.12.14~51e27ad-r9` (new pin, not yet built; installed: `-r8`/`b750caa`; historical r6: `~04923c51-r6`) |
 | apk kernel dependency | `kernel=6.12.112~f0a7348f9cb959e1bf4d0447669b031e-r1` |
 | apk arch | `aarch64_cortex-a53` |
 | apk files | `etc/modules.d/33-nat46`, `lib/apk/packages/kmod-nat46.list`, `lib/modules/6.12.112/nat46.ko` |

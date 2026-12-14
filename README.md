@@ -2,8 +2,9 @@
 
 A fork of [ayourtch/nat46](https://github.com/ayourtch/nat46) with a six-patch series that cuts
 the CPU cost of the NAT46 (MAP-T) datapath on OpenWrt 25.12.6, kernel 6.12.112, MediaTek MT7986
-(GL-MT6000). Based on upstream master `bcbd3e3`, merged on 2026-12-13 in commit `b750caa`
-(see [docs/UPSTREAM-SYNC.md](docs/UPSTREAM-SYNC.md)), and built with the 25.12.6 Filogic SDK
+(GL-MT6000). Based on upstream master `14efd84` (merged 2026-12-13 in `b750caa`,
+re-synced 2026-12-14 in `51e27ad`; see [docs/UPSTREAM-SYNC.md](docs/UPSTREAM-SYNC.md)),
+and built with the 25.12.6 Filogic SDK
 against kernel 6.12.112. The pre-merge patch series against `04923c5` (the revision pinned by
 the OpenWrt v25.12.6 `kmod-nat46` package) is kept unchanged under `patches/04923c5/`.
 Nothing is installed automatically.
@@ -60,8 +61,9 @@ caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and
 * Runtime binding for the fastpath — [`scripts/20-nat46-singlepass`](scripts/20-nat46-singlepass)
   binds `wan map-wan6_4 <underlay>` on ifup and unbinds on ifdown.
 * Build: 25.12.6 SDK; preferred is pinning this fork in the package Makefile
-  (`PKG_SOURCE_VERSION:=b750caa…`, `PKG_MIRROR_HASH:=skip`, `PKG_RELEASE:=8`), or applying
-  `patches/upstream-master/bcbd3e3-perf.patch` to upstream `bcbd3e3`. `PKG_RELEASE` must be
+  (`PKG_SOURCE_VERSION:=51e27ad…`, `PKG_MIRROR_HASH:=skip`, `PKG_RELEASE:=9`; the installed
+  router artifact is still `-r8`/`b750caa`, a `-r9` rebuild is not done yet), or applying
+  `patches/upstream-master/14efd84-perf.patch` to upstream `14efd84`. `PKG_RELEASE` must be
   set before the `KernelPackage` eval ([docs/BUILD.md](docs/BUILD.md), [patches/README.md](patches/README.md)).
 * Promote only after a staged test; keep the previous apk for rollback
   ([docs/RUNBOOK.md](docs/RUNBOOK.md)).
@@ -80,7 +82,7 @@ caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and
 ## Layout
 
 ```
-patches/   04923c5/ (001-004, 006, 007 vs the OpenWrt pin) + upstream-master/ (consolidated vs bcbd3e3)
+patches/   04923c5/ (001-004, 006, 007 vs the OpenWrt pin) + upstream-master/ (consolidated vs 14efd84)
 scripts/   staged test, hotplug helpers, paired benchmark (bench-paired.sh)
 docs/      BUILD, RUNBOOK, BENCHMARKS, GSO-NOTES, SINGLE-PASS, ROBUSTNESS-TODO, UPSTREAM-SYNC
 nat46/     upstream source + the optimisation commits

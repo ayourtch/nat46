@@ -1,11 +1,31 @@
 # Upstream sync — 2026-12-13
 
 Merge of upstream/master into this fork, merge commit
-`b750caab3a2d2d330917cf257ba5a2ae89c94ee2` (2026-12-13). Base before the merge
-was `04923c5` (the OpenWrt 25.12.6 pin); base now is upstream/master
-`bcbd3e3df42cee2caf1e98aad844f0203e90d896`. The pre-merge series is kept
-unchanged under `patches/04923c5/`; the merged delta over `bcbd3e3` is
-`patches/upstream-master/bcbd3e3-perf.patch` (see `patches/README.md`).
+`b750caab3a2d2d330917cf257ba5a2ae89c94ee2` (2026-12-13), followed by the
+2026-12-14 sync below. Base before the first merge was `04923c5` (the OpenWrt
+25.12.6 pin); base now is upstream/master
+`14efd846c7821a394a563c6df4ce18ae984d1144`. The pre-merge series is kept
+unchanged under `patches/04923c5/`; the merged delta over `14efd84` is
+`patches/upstream-master/14efd84-perf.patch` (see `patches/README.md`).
+
+## 2026-12-14 sync (bcbd3e3..14efd84)
+
+Merge commit `51e27add941b61f7ea6a8bc4d8e8bd9b2fc7809e`. All three commits were
+already implemented here in RCU form; the merge is comment-only against our
+tree (upstream's refcount-based `get_nat46_instance{,_dev}()` was not
+reintroduced, and `nat46-core.h` declares no dead prototypes):
+
+| Commit | Subject (short) | Disposition |
+|---|---|---|
+| `1647445` | Serialize instance lookup with instance replacement | already present — `nat46_swap_instance()` reads/replaces under `ref_lock`, caller `synchronize_rcu()`s then releases; datapath via `nat46_get_instance_rcu()`, control via `nat46_get_instance_ref()` |
+| `9d951fc` | Publish config/insert updates only after they parse | already present — copy-on-write in `nat46_insert()`/`nat46_configure()`, publish only on `ret == 0` |
+| `14efd84` | Hold an instance reference while dumping the configuration | already present (RCU form) — `nat64_show_all_configs()` holds `rcu_read_lock()` for the whole dump; invalid/deleting instances skipped |
+
+Build verified 2026-12-14 (SDK, kernel 6.12.112, `-Wall -Werror`): exit 0,
+`vermagic: 6.12.112 SMP mod_unload aarch64`; `tests/*.py` pass. **The artifact
+installed on the router remains `-r8` (merge `b750caa`, validated on hardware
+2026-12-13); this new merge has not been loaded on hardware yet** — installing
+it needs a `-r9` rebuild of the fork pin (see `docs/BUILD.md` §3).
 
 Disposition of all 27 upstream commits (`04923c5..bcbd3e3`, chronological):
 
