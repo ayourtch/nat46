@@ -1,7 +1,7 @@
 # Single-pass download fastpath (patch 006, optimisation P5)
 
 Technical notes for `nat46: single-pass fastpath for MAP-T download`
-(patch file `patches/006-singlepass-download.patch`, sha256
+(patch file `patches/04923c5/006-singlepass-download.patch`, sha256
 `4ec45a8b8ab3391b8bb740365412ac085286570e3a4d4c56a26ef6a2b170c661`,
 693 lines, 6 files, diffed against the P1+P2+P3+GSO base on stock
 `04923c5`; patch numbering in this branch skips 005). This is an
@@ -11,33 +11,31 @@ is still open. Measurements are summarised in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Result in one paragraph
 
-On the validated target (OpenWrt 25.12.6 / mediatek-filogic, kernel
-6.12.112, MAP-T 1:1 with `map-wan6_4` on the `eth1.101` underlay),
-single-flow IPv4 download, on the official r5 battery (2026-12-12,
-same-version A/B toggling only the binding, 5 runs per arm), drops
-from **10.2 ± 0.9 core-s/GB** with the single-pass binding off
-(87 % ± 14 % of one core) to **8.9 ± 1.1 core-s/GB** with the
-single-pass fastpath enabled (87 % ± 21 % of one core), against
-**18.7 ± 1.5 core-s/GB** for verified pure stock (the earlier
-GSO-only build measured 10.3 ± 0.9 core-s/GB). That is **−13 % vs
-the same r5 build with the binding off** and ≈ −52 % vs stock.
-Multi-stream IPv4 download (4 connections, binding on) measured
-**873 ± 28 Mbps** at 101 % ± 11 % of one core (9.2 ± 0.7 core-s/GB).
-Throughput remains server-dependent (Mbps differences between
-configurations are inside the noise; core-s/GB is the robust
-signal — see [BENCHMARKS.md](BENCHMARKS.md)), and upload remains
-capped by the ~300 Mbps line, so no upload gain is demonstrable on
-this line. The gain is
-modest next to the GSO step because GSO superpackets deliberately
-take the fallback xmit path below; what the fastpath removes is the
-entire first IPv6 giro (routing lookup, IPv6 conntrack/FORWARD/
-POST_ROUTING, `dev_queue_xmit` on the MAP device and the backlog
-round-trip) for plain non-GSO packets. Upload is not accelerated
-(see [Upload](#upload-is-deliberately-not-accelerated)).
+**The result that stands is the paired wire-based A/B at line rate** (2026-12-12, same
+build, binding toggled every run, 6+6 pairs, 8 streams, `eth1` RX > 500 Mbps windows):
+P5+P6 **8.76 vs 9.33 core-s/GB (−6.1 %, 95 % CI ±0.26, t = −4.8)**; **P5 alone
+9.28 vs 9.17 (+1.2 %, not significant)**. The earlier single-flow battery's **−13 % for
+P5 alone is historical and not confirmed** by this paired test (block-ordered runs were
+confounded by a monotonic time trend); do not cite it as the P5 result. Full tables and
+the wire/payload labelling are in [BENCHMARKS.md](BENCHMARKS.md).
 
-A paired A/B at line rate later showed that P5's own gain is small and
-not statistically significant; the validated gain is P6's -6.1 %
-(see [GSO aggregates](#gso-aggregates-patch-007-adopted)).
+On the validated target (OpenWrt 25.12.6 / mediatek-filogic, kernel 6.12.112, MAP-T 1:1
+with `map-wan6_4` on the `eth1.101` underlay, r5 battery 2026-12-12), single-flow IPv4
+download with the binding on measured 8.9 ± 1.1 core-s/GB vs 10.2 ± 0.9 off (87 % of one
+core both arms) against 18.7 ± 1.5 for verified pure stock; multi-stream (4 connections,
+binding on) measured 873 ± 28 Mbps at 9.2 ± 0.7 core-s/GB. Those single-flow rows are
+plausibly payload-based (`curl` bytes; raw data outside this repo) while the paired rows
+above are wire-based — see BENCHMARKS.md. Throughput remains server-dependent, and upload
+remains capped by the ~300 Mbps line, so no upload gain is demonstrable here. What the
+fastpath removes is the entire first IPv6 giro (routing lookup, IPv6 conntrack/FORWARD/
+POST_ROUTING — see the explicit netfilter scope under [Hook
+placement](#hook-placement) — `dev_queue_xmit` on the MAP device and the backlog
+round-trip) for plain non-GSO packets; GSO superpackets take the P6 path in the same hook.
+
+> **Branch status (`fix/nat46-robustness`):** the robustness fixes described below
+> (netfilter-scope guarantees, local-destination exclusion, binding hardening, `/proc`
+> status and error propagation) are implemented in this worktree but **not yet validated
+> on hardware**. The validated artefact remains `-r8`/`b750caa`.
 
 ## How it works
 
@@ -54,6 +52,17 @@ priority **−250** (`NF_IP6_PRI_CONNTRACK − 50`):
 * before IPv6 conntrack (−200): handled packets never create an IPv6
   conntrack entry that translation would discard; the IPv4 conntrack
   is created after reinjection, in the IPv4 giro.
+
+**Explicit netfilter scope for handled traffic (the −250 placement is a design
+choice with firewall consequences, not an accident):** because the hook runs
+before conntrack, a packet taken by the fastpath **skips the IPv6 conntrack,
+mangle, FORWARD and POSTROUTING chains entirely**; the only IPv6 netfilter hooks
+it still traverses are defrag and **raw PREROUTING**. After reinjection as IPv4
+it traverses the full IPv4 giro (PREROUTING conntrack/DNAT → routing → FORWARD →
+POSTROUTING), so IPv4 fw4 semantics (DNAT port-forwards, forward_wan, MSS clamp)
+are preserved. An IPv6 rule added later that matches MAP-domain traffic would
+silently not apply to fastpathed packets — re-audit before binding, and `nowan`
+remains the kill switch.
 
 ### Translation and reinjection
 
@@ -89,17 +98,49 @@ echo "nowan map-wan6_4"       > /proc/net/nat46/control   # unbind
 One binding per netns `{underlay ifindex, MAP device}` is published
 with `rcu_assign_pointer()` under a bind lock plus
 `synchronize_rcu()`; device destroy and netns exit unbind first, so
-readers never dereference a freed device. `nf_defrag_ipv6_enable()`
+readers never dereference a freed device. Robustness-branch hardening of
+the binding (all in `nat46/modules/nat46-module.c`):
+
+* **Unique per netns:** a second, different `wan` binding while one is
+  active is refused with `-EBUSY` (propagated to the `/proc` writer) instead
+  of silently replacing the first; re-binding the same pair is idempotent.
+* **No publish-after-unregister race:** endpoint validity
+  (`dev_net`/`reg_state`/`ifindex`) is re-validated **under** the bind lock
+  immediately before publication, closing the window where the underlay
+  could enter unregister between lookup and publish; the netdevice
+  notifier (unregister) then either finds no binding or removes the one
+  just published — never a dangling pointer.
+* **Rename:** `NETDEV_CHANGENAME` updates the stored underlay/nat46dev
+  names in the binding, so a rename does not wedge the binding in `-EBUSY`
+  until `nowan` (a torn name read in the RCU hook is at worst one packet
+  falling back to the stock path).
+* **Anti-reuse:** the binding snapshots name + ifindex + device pointer;
+  recreating the underlay under the same name with a different ifindex
+  simply stops matching (fail-closed fallback), it is never silently
+  re-pointed at the new device.
+* **Status and errors are observable:** `/proc/net/nat46/control` prints
+  `# fastpath wan <MAPDEV> <UNDERLAY>` while bound and `# fastpath none`
+  otherwise (this is what `scripts/check-snapshot.sh` asserts). Failed
+  `wan`/`nowan`/`remove` writes return a real error to the writer
+  (`write(2)` fails, hotplug scripts exit non-zero) instead of silently
+  doing nothing; `nowan` on an already-removed nat46 device is a
+  successful no-op (teardown path), while a missing argument stays an
+  error. `nf_defrag_ipv6_enable()`
 is taken lazily at first bind and released at unbind (refcounted
 per netns upstream, so it does not disturb an IPv6 conntrack that
 already enabled defrag). The IPv6 route to the MAP prefix stays in
 place: all fallback traffic still needs it. [`scripts/20-nat46-singlepass`](../scripts/20-nat46-singlepass)
 is the hotplug that binds on `wan6_4` ifup and unbinds on ifdown
-(idempotent rebind, no-op without the control file or the device).
+(idempotent rebind). It is a no-op (exit 0, logged warning) only when the
+control file is missing; if the MAP device (or the underlay) does not appear
+within ~5 s on an up event it logs ERROR and exits 1 without binding.
 
-If the underlay is recreated with a new ifindex the binding silently
-stops matching and traffic falls back to the stock path until
-rebound; that is a deliberate fail-safe, not an error path.
+If the underlay is recreated with a new ifindex the binding stops
+matching and traffic falls back to the stock path until rebound; that
+is a deliberate fail-safe. It is no longer silent in the branch kernel:
+the binding is dropped by the unregister notifier at deletion time, so
+`/proc` shows `# fastpath none` and a fresh `wan` bind is required
+(which `scripts/20-nat46-singlepass` performs on ifup).
 
 ## Strict scope and fallback
 
@@ -109,9 +150,13 @@ The fastpath handles a packet only if **all** pre-checks pass
 `skb->next`, no GSO, no fraglist, no VLAN tag still present, no
 encapsulation/remcsum/nested-checksum state, no dst already attached,
 valid IPv6 header, `nexthdr` is plain TCP or UDP, neither address
-multicast or link-local, L4 header linear, and both addresses
-translate under this instance's rules (`pairs_xlate_v6_to_v4_outer`:
-destination via the local rule, source via the remote rule).
+multicast or link-local, **destination is not a local IPv6 address of
+this netns** (branch fix: `ipv6_chk_addr()` — MAP-domain/ULA/gateway
+addresses owned by the box are never stolen, translated or reinjected
+as IPv4; they fall back to stock IPv6 local delivery), L4 header linear,
+and both addresses translate under this instance's rules
+(`pairs_xlate_v6_to_v4_outer`: destination via the local rule, source
+via the remote rule).
 
 Everything else returns `NF_ACCEPT` with the skb semantically
 untouched (possible `pskb_may_pull()` linearisation aside) and takes
@@ -123,7 +168,7 @@ translation):
 | ICMPv6 (errors with inner packet, echo) | Inner-packet fixup/PTB logic stays in the slowpath only |
 | Fragments | Reassemblable fragments are handled after defrag as today; residual/non-first fragments keep the per-fragment xmit translation. The pre-existing fragment limitation (see README) is unchanged |
 | GSO/GRO superpackets, fraglists | Left to the GSO passthrough/segmentation fallback in xmit; translating a superpacket in the hook would break IPv4 conntrack assumptions |
-| Outside the MAP domain, native IPv6, router-local destinations | MAP-domain match is the definition of the handled set |
+| Outside the MAP domain, native IPv6, router-local destinations | MAP-domain match is the definition of the handled set; local destinations are additionally excluded explicitly (`ipv6_chk_addr()`, branch fix) so a MAP-domain-looking local address is never taken by the hook |
 | Multicast/link-local/non-host packets | Never translated |
 | Cloned/shared skbs (e.g. with a packet tap active) | In-place rewrite requires an unshared skb; the xmit path copies as today |
 | Extension headers, ESP/AH, tunnels, packets with a dst already attached | Out of the strict plain-TCP/UDP scope |
@@ -175,11 +220,13 @@ of this patch.
   handled downloads still see, after reinjection and unchanged, the
   IPv4 PREROUTING conntrack/DNAT (so DNAT port-forwards apply), the
   IPv4 `forward_wan` chain, the TCP MSS clamp in `mangle_forward`,
-  and the IPv4 Tailscale chains. Skipped are only IPv6 chains with
-  no effect on MAP-domain traffic (empty raw/mangle PREROUTING,
-  IPv6 dstnat containing only `nfproto ipv4` rules, IPv6 conntrack
-  entries that translation discarded anyway). Caveat: this is a
-  snapshot of one ruleset — a future IPv6 PREROUTING rule matching
+  and the IPv4 Tailscale chains. Skipped are the IPv6 chains between
+  the hook and translation — conntrack, mangle, FORWARD, POSTROUTING —
+  which on the audited ruleset had no effect on MAP-domain traffic
+  (empty raw/mangle PREROUTING, IPv6 dstnat containing only
+  `nfproto ipv4` rules, IPv6 conntrack entries that translation
+  discarded anyway); raw IPv6 PREROUTING still applies. Caveat: this
+  is a snapshot of one ruleset — a future IPv6 rule matching
   MAP-domain traffic must be re-audited before binding, and `nowan`
   remains the kill switch.
 
@@ -223,6 +270,15 @@ are in [BENCHMARKS.md](BENCHMARKS.md).
   end-to-end DNAT/MAC-block/DNS-block validation, and a test with
   IPv6 re-enabled on the LAN. See [ROBUSTNESS-TODO.md](ROBUSTNESS-TODO.md)
   for the objective and pass criterion of each.
+* **Branch fixes not covered on hardware yet:** the local-destination
+  exclusion, the binding re-validation/`-EBUSY`/rename handling, the
+  `/proc` error propagation and the `# fastpath …` status line above
+  have local/SDK-level evidence (cross-build, script and model tests)
+  but no router run; known residual edges are the theoretical netns-move
+  of the underlay (`dev_change_net_namespace` leaves a stale but safe
+  binding until `nowan`) and a benign torn-name read on rename (KCSAN
+  would flag the in-place name update). Treat none of the branch items
+  as hardware-verified until the TODO list is run with the branch build.
 
 ## GSO aggregates (patch 007, adopted)
 
@@ -248,7 +304,9 @@ module, 6+6 pairs:
 | P5 only | 9.28 | 9.17 | +0.11 +- 0.25 | +1.1 | +1.2 % (ns) |
 
 The plain fastpath (P5) alone has no measurable effect; the gain
-comes from the GSO fastpath, and P6 requires P5. Earlier
+comes from the GSO fastpath, and P6 requires P5. The historical
+single-flow −13 % P5 figure at the top of the r5 battery section in
+BENCHMARKS.md is superseded by this paired result. Earlier
 block-ordered comparisons (CLI: 12.93 / 12.43 / 11.61; 4 streams:
 11.40 / 11.13 / 10.67) are not evidence: in both the last block won
 regardless of the variant, because of a monotonic time trend. Only

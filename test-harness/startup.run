@@ -46,6 +46,17 @@ droptrace start
 echo 1 >/proc/sys/net/ipv4/ip_forward
 echo 1 >/proc/sys/net/ipv6/conf/all/forwarding
 
-run /mnt/host/test-harness/tests/basic/test.run
+# Writable capture share: myinit already mounted "host-code" (this
+# test-harness/ directory, read-only) at /mnt/host. The "host-capture"
+# 9p share exposes only test-data/captured/ on the host; mount it over
+# the captured/ directory so captures can be written back without the
+# guest being able to modify scripts or expected files on the host.
+# NOTE: myinit's script interpreter is one-command-per-line with no
+# shell operators (no ||, &&, pipes or quotes): keep this mount line
+# bare, exactly in myinit's own documented form.
+mount -t 9p host-capture /mnt/host/test-data/captured -o trans=virtio,version=9p2000.L
+
+run /mnt/host/tests/basic/test.run
+run /mnt/host/tests/badcsum/test.run
 
 

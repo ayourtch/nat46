@@ -35,6 +35,8 @@
 #include <net/checksum.h>
 #include <net/gso.h>
 #include <net/ip6_checksum.h>
+#include <net/ipv6.h>
+#include <linux/atomic.h>
 
 #include "nat46-glue.h"
 #include "nat46-core.h"
@@ -927,6 +929,34 @@ static __sum16 csum_ipv6_remagic(const struct in6_addr *saddr,
   return csum;
 }
 
+/* Normalise a completed v6->v4 L4 checksum: a folded result of
+ * 0x0000 is the negative zero of one's-complement arithmetic and is
+ * transmitted as 0xffff in IPv4 (for UDP 0x0000 would mean "no
+ * checksum", RFC 768/8200 8.1); mirror ip6_update_csum() for v4->v6.
+ * Never applied to CHECKSUM_PARTIAL seeds, which may legitimately
+ * be 0x0000/0xffff (~pseudoheader). ICMP gets the same wire
+ * normalisation for consistency; 0x0000 and 0xffff validate alike
+ * there, so this cannot change validity. */
+static __sum16 nat46_csum16_to_v4(__sum16 csum)
+{
+  return csum == 0 ? (__sum16)0xffff : csum;
+}
+
+/* Drop a stale CHECKSUM_COMPLETE state after in-place translation:
+ * skb->csum was computed over the old family's pseudoheader/layout
+ * and its csum_start offset shifts with the header. Forcing NONE
+ * (as the P5 fastpath already does) makes the receiver of the new
+ * family validate from scratch instead of trusting a stale sum;
+ * CHECKSUM_PARTIAL/GSO seeds are re-stamped by their callers and
+ * are not touched here. */
+static void nat46_drop_stale_complete_csum(struct sk_buff *skb)
+{
+  if (skb->ip_summed == CHECKSUM_COMPLETE) {
+    skb->ip_summed = CHECKSUM_NONE;
+    skb->csum = 0;
+  }
+}
+
 /* Update ICMPv6 type/code with incremental checksum adjustment */
 static void update_icmp6_type_code(nat46_instance_t *nat46, struct icmp6hdr *icmp6h, u8 type, u8 code) {
   u16 old_tc = *((u16 *)icmp6h);
@@ -943,9 +973,35 @@ static void update_icmp6_type_code(nat46_instance_t *nat46, struct icmp6hdr *icm
 }
 
 
+/* Inner ICMPv6 echo -> ICMPv4 echo inside a quoted packet
+ * (xlate_payload6_to4): update_icmp6_type_code() changes BOTH the
+ * type/code word and, incrementally, the inner checksum word, and
+ * the outer checksum (*ul_sum, covering the quoted packet) must
+ * track both deltas -- otherwise it is off by exactly the
+ * type/code delta (2x effect vs. checksum-only propagation). */
+static void update_icmp6_inner_echo(nat46_instance_t *nat46,
+                                    struct icmp6hdr *icmp6h,
+                                    u8 type, u16 *ul_sum)
+{
+  u16 old_tc = *((u16 *)icmp6h);
+  u16 old_csum = icmp6h->icmp6_cksum;
+
+  update_icmp6_type_code(nat46, icmp6h, type, icmp6h->icmp6_code);
+  if (ul_sum) {
+    *ul_sum = csum16_upd(*ul_sum, old_csum, icmp6h->icmp6_cksum);
+    *ul_sum = csum16_upd(*ul_sum, old_tc, *((u16 *)icmp6h));
+  }
+}
+
 static u16 get_next_ip_id(void) {
-  static u16 id = 0;
-  return id++;
+  static atomic_t id = ATOMIC_INIT(0);
+
+  /* The old "static u16 id++" raced on SMP and could hand the same
+   * IPv4 ID to concurrent packets. An atomic counter keeps IDs
+   * unique modulo 2^16 (wrapping is fine: IDs are only required
+   * to differ for concurrently outstanding datagrams) at the cost
+   * of one locked increment on a path already taking RCU locks. */
+  return (u16)atomic_inc_return(&id);
 }
 
 static u16 fold_ipv6_frag_id(u32 v6id) {
@@ -1087,12 +1143,21 @@ static int xlate_payload6_to4(nat46_instance_t *nat46, void *pv6, void *ptrans_h
     }
   }
 
+  /* After the atomic-fragment adjustment v6_len must still cover
+   * a full IPv6 header; otherwise the memmove length below would
+   * go negative and wrap into a huge size_t. Checked here, before
+   * any byte of the quoted packet is mutated. */
+  if (v6_len < (int)sizeof(struct ipv6hdr)) {
+    nat46debug(0, "xlate_payload6_to4: inner packet too short after frag (%d)", v6_len);
+    return 0;
+  }
 
   switch(proto) {
     case NEXTHDR_TCP: {
       struct tcphdr *th = ptrans_hdr;
       u16 sum1 = csum_ipv6_unmagic(nat46, &ip6h->saddr, &ip6h->daddr, infrag_payload_len, NEXTHDR_TCP, th->check);
       u16 sum2 = csum_tcpudp_remagic(v4saddr, v4daddr, infrag_payload_len, NEXTHDR_TCP, sum1); /* add pseudoheader */
+      sum2 = nat46_csum16_to_v4(sum2);
       if(ul_sum) {
         *ul_sum = csum16_upd(*ul_sum, th->check, sum2);
         }
@@ -1108,6 +1173,7 @@ static int xlate_payload6_to4(nat46_instance_t *nat46, void *pv6, void *ptrans_h
       }
       sum1 = csum_ipv6_unmagic(nat46, &ip6h->saddr, &ip6h->daddr, infrag_payload_len, NEXTHDR_UDP, udp->check);
       sum2 = csum_tcpudp_remagic(v4saddr, v4daddr, infrag_payload_len, NEXTHDR_UDP, sum1); /* add pseudoheader */
+      sum2 = nat46_csum16_to_v4(sum2);
       if(ul_sum) {
         *ul_sum = csum16_upd(*ul_sum, udp->check, sum2);
         }
@@ -1122,15 +1188,21 @@ static int xlate_payload6_to4(nat46_instance_t *nat46, void *pv6, void *ptrans_h
         *ul_sum = csum16_upd(*ul_sum, sum0, sum1);
         }
       icmp6h->icmp6_cksum = sum1;
-      proto = IPPROTO_ICMP;
       switch(icmp6h->icmp6_type) {
         case ICMPV6_ECHO_REQUEST:
-          update_icmp6_type_code(nat46, icmp6h, ICMP_ECHO, icmp6h->icmp6_code);
+          update_icmp6_inner_echo(nat46, icmp6h, ICMP_ECHO, ul_sum);
+          proto = IPPROTO_ICMP;
           break;
         case ICMPV6_ECHO_REPLY:
-          update_icmp6_type_code(nat46, icmp6h, ICMP_ECHOREPLY, icmp6h->icmp6_code);
+          update_icmp6_inner_echo(nat46, icmp6h, ICMP_ECHOREPLY, ul_sum);
           break;
         default:
+          /* Unknown (incl. nested-error) inner ICMPv6 types are not
+           * translatable by this echo-only mapping: do not claim
+           * IPPROTO_ICMP. NEXTHDR_NONE (59) makes the quoted packet
+           * unusable to the receiver instead of mislabelling an
+           * ICMPv6 type number as an IPv4 ICMP type. */
+          proto = NEXTHDR_NONE;
           break;
       }
     }
@@ -1142,7 +1214,14 @@ static int xlate_payload6_to4(nat46_instance_t *nat46, void *pv6, void *ptrans_h
     *ul_sum = rechecksum16(iph, 10, *ul_sum);
   }
 
-  memmove(((char *)pv6) + IPV4HDRSIZE, get_next_header_ptr6(ip6h, v6_len), v6_len - IPV4HDRSIZE);
+  /* Copy only the bytes after the (possibly atomic-fragment) IPv6
+   * header: v6_len was already reduced by the fragment header
+   * above, so the payload is v6_len - sizeof(struct ipv6hdr).
+   * The old length (v6_len - IPV4HDRSIZE) read IPV6V4HDRDELTA
+   * bytes past the end of the quoted packet (into whatever
+   * followed it in the skb) and relied on the tail trim to drop
+   * them; those bytes are now never read. */
+  memmove(((char *)pv6) + IPV4HDRSIZE, get_next_header_ptr6(ip6h, v6_len), v6_len - IPV6HDRSIZE);
   memcpy(pv6, iph, IPV4HDRSIZE);
   *ptailTruncSize += IPV6V4HDRDELTA;
   return (v6_len - IPV6V4HDRDELTA);
@@ -1717,10 +1796,15 @@ static int pairs_xlate_v6_to_v4_outer(nat46_instance_t *nat46, struct ipv6hdr *i
  *
  * fam_bit is SKB_GSO_TCPV6 (v6->v4) or SKB_GSO_TCPV4 (v4->v6).
  */
-static int nat46_gso_tcp_eligible(struct sk_buff *skb, u16 fam_bit)
+static int nat46_gso_tcp_eligible(struct sk_buff *skb, unsigned int fam_bit)
 {
   struct skb_shared_info *shinfo = skb_shinfo(skb);
-  u16 type = shinfo->gso_type;
+  /* gso_type is unsigned int in 6.12 (SKB_GSO_UDP_L4 / FRAGLIST live
+   * above bit 15); a u16 truncation would silently turn those bits
+   * into "no extra bits" and could pass a UDP/FRAGLIST aggregate. */
+  unsigned int type = shinfo->gso_type;
+  int net_off = skb_network_offset(skb);
+  int l4_off;
 
   if (!skb_is_gso(skb))
     return 0;
@@ -1754,6 +1838,22 @@ static int nat46_gso_tcp_eligible(struct sk_buff *skb, u16 fam_bit)
     return 0;
   if (skb->encapsulation || skb->remcsum_offload)
     return 0;
+  if (net_off < 0)
+    return 0;
+  /* Exact L4 start for a plain (unfragmented, no extension header)
+   * aggregate: the callers only invoke the passthrough for
+   * proto == TCP at the plain network header. IPv4 reads ihl from
+   * the (already pulled) header; a bogus ihl rejects. */
+  if (fam_bit == SKB_GSO_TCPV6) {
+    l4_off = net_off + (int)sizeof(struct ipv6hdr);
+  } else if (fam_bit == SKB_GSO_TCPV4) {
+    unsigned int ihl = ip_hdr(skb)->ihl << 2;
+    if (ihl < sizeof(struct iphdr))
+      return 0;
+    l4_off = net_off + (int)ihl;
+  } else {
+    return 0;
+  }
   if (skb->ip_summed == CHECKSUM_PARTIAL) {
     int csum_off;
 
@@ -1780,9 +1880,12 @@ static int nat46_gso_tcp_eligible(struct sk_buff *skb, u16 fam_bit)
      * skb_csum_hwoffload_help(). Anything failing validation
      * keeps the conservative segmentation fallback. */
     csum_off = skb_checksum_start_offset(skb);
-    if (csum_off < 0)
-      return 0;
-    if (csum_off < skb_network_offset(skb))
+    /* Exact match, not just >= network header: a seed planted after
+     * an extension/other header would make tcp_hdr() (v4->v6 port
+     * lookup and the downstream segmenter) read the wrong bytes,
+     * and the re-stamped seed below would be written at a
+     * different offset than the sender intended. */
+    if (csum_off != l4_off)
       return 0;
     if ((unsigned int)csum_off + sizeof(struct tcphdr) >
         skb_headlen(skb))
@@ -1791,6 +1894,21 @@ static int nat46_gso_tcp_eligible(struct sk_buff *skb, u16 fam_bit)
   } else if (skb->ip_summed == CHECKSUM_UNNECESSARY) {
     if (skb->csum_level != 0)
       return 0;
+    /* UNNECESSARY carries no csum_start to validate against, and
+     * transport_header may be unset/stale on forwarded/GRO paths.
+     * tcp_hdr() is used unconditionally below (v4->v6 port lookup,
+     * seed install) and by tcp_gso_segment() in the fallback, so
+     * repair it to the exact plain-TCP offset here -- but only
+     * when the whole TCP header is linear, otherwise take the
+     * (now transport-repaired) segmentation fallback instead of
+     * dereferencing a stale header pointer. All mutations in this
+     * function happen only on the path that returns 1, and they
+     * set transport_header to the validated L4 offset, which is
+     * also correct for the fallback if the caller then rejects
+     * the passthrough on length grounds. */
+    if ((unsigned int)l4_off + sizeof(struct tcphdr) > skb_headlen(skb))
+      return 0;
+    skb_set_transport_header(skb, l4_off);
   } else {
     return 0;
   }
@@ -1819,11 +1937,51 @@ static int nat46_gso_segment_fallback(struct sk_buff *skb,
 {
   struct sk_buff *segs, *seg, *next;
 
+  /* tcp_gso_segment() dereferences tcp_hdr(skb); on forwarded/GRO
+   * paths transport_header may be unset (~0U) or stale. Repair it
+   * to the plain L4 offset (same derivation as the eligibility
+   * check) before segmenting so the fallback does not fail with
+   * -EINVAL/drop inside the segmenter. For CHECKSUM_PARTIAL with
+   * a validated csum_start that value is authoritative; for
+   * UNNECESSARY/other states derive it from the network header
+   * (ihl for IPv4, fixed 40 for IPv6).
+   *
+   * Scope note (verified on 6.12 ip6_offload.c/af_inet.c/
+   * tcp_offload.c): inet_gso_segment()/ipv6_gso_segment() call
+   * skb_reset_transport_header() after pulling the IP header,
+   * before tcp_gso_segment(), so a stale-but-set transport_header
+   * is corrected by the segmenters themselves; this repair mainly
+   * covers the unset (~0U) case reaching a segmenter that reads
+   * tcp_hdr() earlier. Conversely a CHECKSUM_PARTIAL skb whose
+   * csum_start does not point at the (reset) transport header is
+   * rejected by tcp_gso_segment() and dropped by the fallback
+   * (return 0 below): we deliberately do NOT rewrite csum_start
+   * to the plain L4 offset, because that would apply the
+   * sender's seed at a different layer than the one it was
+   * planted for. Dropping is the safe outcome there. */
+  if (!skb_transport_header_was_set(skb)) {
+    int net_off = skb_network_offset(skb);
+    int l4_off = -1;
+    if (net_off >= 0) {
+      if (skb->protocol == htons(ETH_P_IPV6))
+        l4_off = net_off + (int)sizeof(struct ipv6hdr);
+      else if (skb->protocol == htons(ETH_P_IP))
+        l4_off = net_off + (int)(ip_hdr(skb)->ihl << 2);
+    }
+    if (l4_off >= 0 && (unsigned int)l4_off <= skb_headlen(skb))
+      skb_set_transport_header(skb, l4_off);
+  }
+
   segs = skb_gso_segment(skb, 0);
   if (IS_ERR(segs))
     return 0;
   consume_skb(skb);
   skb_list_walk_safe(segs, seg, next) {
+    /* Segments come back as a linked list; each one is now fed to
+     * the input function (and possibly netif_rx()) as a standalone
+     * skb, so unlink it first -- otherwise the consumer can walk
+     * into the following segments through seg->next. */
+    skb_mark_not_on_list(seg);
     if (0 == input(seg))
       dev_kfree_skb_any(seg);
   }
@@ -1893,12 +2051,12 @@ int nat46_ipv6_input(struct sk_buff *old_skb) {
      * L4 length still fits the 16-bit IPv4 total length after the
      * header shrinks by 20 bytes, with skb->len exactly covering
      * header + aggregate (no padding), and the TCP header linear. */
-    if (nat46_gso_tcp_eligible(skb, SKB_GSO_TCPV6) &&
-        proto == NEXTHDR_TCP &&
+    if (proto == NEXTHDR_TCP &&
         agg_len >= sizeof(struct tcphdr) &&
         agg_len <= 65535 - IPV4HDRSIZE &&
         skb->len == sizeof(struct ipv6hdr) + agg_len &&
-        pskb_may_pull(skb, sizeof(struct ipv6hdr) + sizeof(struct tcphdr))) {
+        pskb_may_pull(skb, sizeof(struct ipv6hdr) + sizeof(struct tcphdr)) &&
+        nat46_gso_tcp_eligible(skb, SKB_GSO_TCPV6)) {
       ip6h = ipv6_hdr(skb);
       is_gso_tcp = 1;
       nat46debug(2, "[nat46] GSO TCPv6 passthrough: agg %u segs %u size %u",
@@ -1967,6 +2125,13 @@ int nat46_ipv6_input(struct sk_buff *old_skb) {
           }
           goto out;
         }
+        /* Reassembly may have swapped in a fresh (non-linear) skb:
+         * re-pull the IPv6 header before the ICMP fixup memmoves
+         * over the inner packet (the ICMP branch below pulls the
+         * whole inner packet for errors; this covers the header
+         * bytes overwritten by the v4 header build as well). */
+        if (!pskb_may_pull(skb, sizeof(struct ipv6hdr)))
+          goto out;
         ip6h = ipv6_hdr(skb);
         v6packet_l3size = sizeof(struct ipv6hdr);
         l3_infrag_payload_len = ntohs(ip6h->payload_len);
@@ -2010,7 +2175,7 @@ int nat46_ipv6_input(struct sk_buff *old_skb) {
         } else if (!is_gso_tcp) {
         u16 sum1 = csum_ipv6_unmagic(nat46, &ip6h->saddr, &ip6h->daddr, l3_infrag_payload_len, NEXTHDR_TCP, th->check);
         u16 sum2 = csum_tcpudp_remagic(v4saddr, v4daddr, l3_infrag_payload_len, NEXTHDR_TCP, sum1);
-        th->check = sum2;
+        th->check = nat46_csum16_to_v4(sum2);
         }
         /* GSO passthrough: th->check is rewritten as the new-family
          * aggregate seed after the header translation below. */
@@ -2042,7 +2207,10 @@ int nat46_ipv6_input(struct sk_buff *old_skb) {
         }
         sum1 = csum_ipv6_unmagic(nat46, &ip6h->saddr, &ip6h->daddr, l3_infrag_payload_len, NEXTHDR_UDP, udp->check);
         sum2 = csum_tcpudp_remagic(v4saddr, v4daddr, l3_infrag_payload_len, NEXTHDR_UDP, sum1);
-        udp->check = sum2;
+        /* RFC 768: computed zero is sent as 0xffff, never 0x0000
+         * ("no checksum"). The zero_csum_pass case above keeps an
+         * incoming 0 untouched on purpose (explicit local config). */
+        udp->check = nat46_csum16_to_v4(sum2);
         break;
         }
       case NEXTHDR_ICMP: {
@@ -2079,6 +2247,7 @@ int nat46_ipv6_input(struct sk_buff *old_skb) {
         icmp6h->icmp6_cksum = sum1;
         nat46debug_dump(nat46, 10, icmp6h, l3_infrag_payload_len);
         nat46_fixup_icmp6(nat46, ip6h, icmp6h, skb, &tailTruncSize);
+        icmp6h->icmp6_cksum = nat46_csum16_to_v4(icmp6h->icmp6_cksum);
         proto = IPPROTO_ICMP;
         break;
         }
@@ -2107,13 +2276,26 @@ int nat46_ipv6_input(struct sk_buff *old_skb) {
   truncSize = v6packet_l3size - sizeof(struct iphdr); /* chop first 20/28 bytes */
   skb_pull(skb, truncSize);
   if (tailTruncSize > 0) {
-    if (tailTruncSize > skb->len) {
+    int new_len = (int)sizeof(struct iphdr) + l3_infrag_payload_len - tailTruncSize;
+    if (tailTruncSize > skb->len || new_len < (int)sizeof(struct iphdr) ||
+        new_len > skb->len) {
       nat46debug(0, "[nat46] Invalid tail truncation");
       goto out;
     }
-    /* skb_put(skb, -tailTruncSize) passes a huge unsigned length to the
-     * kernel helper; skb_trim() is the correct way to shorten the tail. */
-    skb_trim(skb, skb->len - tailTruncSize);
+    /* Trim to the length implied by the (declared) IPv4 tot_len
+     * below, not merely by tailTruncSize: skb->len may exceed the
+     * declared IPv6 payload (padding/trailing frags), and those
+     * bytes must not survive past tot_len. Use pskb_trim(), not
+     * skb_trim(): in 6.12 skb_trim() WARNs and is a no-op on a
+     * non-linear skb (the ICMP-error pull above linearises only
+     * header + declared payload, trailing frags may remain),
+     * while pskb_trim() truncates/drops frags correctly. On error
+     * (cloned expand) drop instead of emitting a malformed skb
+     * whose len disagrees with tot_len. */
+    if (pskb_trim(skb, new_len)) {
+      nat46debug(0, "[nat46] Could not trim translated skb");
+      goto out;
+    }
   }
   l3_infrag_payload_len -= tailTruncSize;
   skb_reset_network_header(skb);
@@ -2139,6 +2321,10 @@ int nat46_ipv6_input(struct sk_buff *old_skb) {
     skb->csum_start = skb_transport_header(skb) - skb->head;
     skb->csum_offset = offsetof(struct tcphdr, check);
   }
+
+  /* GSO stamp above (if any) already replaced ip_summed; a plain
+   * CHECKSUM_COMPLETE skb->csum still refers to the IPv6 layout. */
+  nat46_drop_stale_complete_csum(skb);
 
   if (ntohs(iph->tot_len) >= 2000) {
     nat46debug(1, "Too big IP len: %d", ntohs(iph->tot_len));
@@ -2247,6 +2433,8 @@ int nat46_v6_fastpath(struct sk_buff *skb, struct net_device *nat46dev)
   int csum_off;
   int is_gso;
   int ret = 0;
+  unsigned int saved_th = 0; /* full field width: preserves the ~0U unset state */
+  int saved_th_valid = 0;
 
   if (!nat46dev)
     return 0;
@@ -2272,10 +2460,18 @@ int nat46_v6_fastpath(struct sk_buff *skb, struct net_device *nat46dev)
                skb->protocol != htons(ETH_P_IPV6) ||
                skb->dev == nat46dev ||
                skb->encapsulation || skb->remcsum_offload ||
-               skb->csum_not_inet || skb->csum_level ||
+               skb->csum_level ||
                skb_dst(skb) ||
                skb->len < (int)sizeof(struct ipv6hdr)))
     goto out;
+  /* skb->csum_not_inet exists only under CONFIG_IP_SCTP; this
+   * fastpath accepts plain TCP/UDP only (never SCTP), so the check
+   * is both redundant for the accepted protocols and a build break
+   * with CONFIG_IP_SCTP=n if referenced unguarded. */
+#if IS_ENABLED(CONFIG_IP_SCTP)
+  if (skb->csum_not_inet)
+    goto out;
+#endif
 
   if (!pskb_may_pull(skb, sizeof(struct ipv6hdr)))
     goto out;
@@ -2303,6 +2499,22 @@ int nat46_v6_fastpath(struct sk_buff *skb, struct net_device *nat46dev)
       (ipv6_addr_type(&ip6h->daddr) & (IPV6_ADDR_LINKLOCAL | IPV6_ADDR_MULTICAST)))
     goto out;
 
+  /* Never steal traffic addressed to a local IPv6 address (the
+   * router itself, incl. MAP-domain/ULA/gateway addresses assigned
+   * to any local interface): translating and reinjecting it as
+   * IPv4 would bypass the IPv6 firewall/local delivery. Such
+   * packets take the stock path. dev == NULL matches an address
+   * local on any interface in this netns; strict == 0 also counts
+   * tentative/temporary locals the stack would deliver locally.
+   * skb->dev is the ingress underlay; fall back to nat46dev's netns
+   * (same netns in every supported deployment -- the instance is
+   * looked up on nat46dev under the same RCU section). */
+  {
+    struct net *net = dev_net(skb->dev ? skb->dev : nat46dev);
+    if (ipv6_chk_addr(net, &ip6h->daddr, NULL, 0))
+      goto out;
+  }
+
   l3_payload_len = ntohs(ip6h->payload_len);
   /* IPv4 tot_len is 16 bit: refuse anything that would wrap; the
    * L4 header must fit inside the declared payload (the stock
@@ -2326,6 +2538,13 @@ int nat46_v6_fastpath(struct sk_buff *skb, struct net_device *nat46dev)
    * rejects frag_list/DODGY/PARTIAL/FRAGLIST/tunnel bits and
    * repairs the transport header from csum_start. */
   if (is_gso) {
+    /* nat46_gso_tcp_eligible() repairs transport_header in place.
+     * Save it so that every fallback below (NF_ACCEPT, skb not
+     * consumed) restores the exact incoming state -- the header
+     * comment's "semantically untouched" contract. pskb_may_pull()
+     * linearisation itself is not (and need not be) undone. */
+    saved_th = skb->transport_header;
+    saved_th_valid = 1;
     if (!nat46_gso_tcp_eligible(skb, SKB_GSO_TCPV6))
       goto out;
     ip6h = ipv6_hdr(skb);
@@ -2369,8 +2588,8 @@ int nat46_v6_fastpath(struct sk_buff *skb, struct net_device *nat46dev)
       } else {
         u16 sum1 = csum_ipv6_unmagic(nat46, &ip6h->saddr, &ip6h->daddr,
                                      l3_payload_len, NEXTHDR_TCP, th->check);
-        th->check = csum_tcpudp_remagic(v4saddr, v4daddr, l3_payload_len,
-                                        NEXTHDR_TCP, sum1);
+        th->check = nat46_csum16_to_v4(csum_tcpudp_remagic(v4saddr, v4daddr,
+                                           l3_payload_len, NEXTHDR_TCP, sum1));
       }
     } else {
       struct udphdr *udp = add_offset(ip6h, sizeof(struct ipv6hdr));
@@ -2380,8 +2599,8 @@ int nat46_v6_fastpath(struct sk_buff *skb, struct net_device *nat46dev)
       } else if (!((udp->check == 0) && zero_csum_pass)) {
         u16 sum1 = csum_ipv6_unmagic(nat46, &ip6h->saddr, &ip6h->daddr,
                                      l3_payload_len, NEXTHDR_UDP, udp->check);
-        udp->check = csum_tcpudp_remagic(v4saddr, v4daddr, l3_payload_len,
-                                         NEXTHDR_UDP, sum1);
+        udp->check = nat46_csum16_to_v4(csum_tcpudp_remagic(v4saddr, v4daddr,
+                                           l3_payload_len, NEXTHDR_UDP, sum1));
       }
     }
   }
@@ -2451,6 +2670,8 @@ int nat46_v6_fastpath(struct sk_buff *skb, struct net_device *nat46dev)
   ret = 1;
 
 out:
+  if (!ret && saved_th_valid)
+    skb->transport_header = saved_th;
   rcu_read_unlock();
   return ret;
 }
@@ -2671,18 +2892,34 @@ int nat46_ipv4_input(struct sk_buff *old_skb) {
   nat46debug(5, "nat46_ipv4_input protocol: %d, len: %d, flags: %02x", hdr4->protocol, skb->len, IPCB(skb)->flags);
   v4packet_l3size = hdr4->ihl << 2;
   l4_payload_len = ntohs(hdr4->tot_len) - v4packet_l3size;
+  /* Linearise the WHOLE IPv4 header (incl. options, up to 60 bytes)
+   * before any later path writes the new 40/48-byte IPv6 header
+   * in place (memset/fill up to v6packet_l3size) and before the
+   * ICMP fixup mutates words at ihl*4. With NETIF_F_SG only the
+   * first 20 bytes were guaranteed linear above; an options-carrying
+   * packet with headlen == 20 (default and non-first-fragment
+   * branches, which read no L4 header and therefore never pull
+   * further) would otherwise take an OOB write past the linear
+   * head. skb is private here; after cow/push below the linear
+   * area covers v6packet_l3size on every branch (delta > 0:
+   * headroom via skb_cow_head + headlen >= v4packet_l3size;
+   * delta <= 0: the pulled header itself). hdr4 is refreshed
+   * because the pull may reallocate the head. */
+  if (!pskb_may_pull(skb, v4packet_l3size))
+    goto out;
+  hdr4 = ip_hdr(skb);
   if (skb_is_gso(skb)) {
     /* Passthrough requires plain unfragmented TCP (no added frag
      * header on the v6 side), the aggregate length covering the
      * whole skb, and a linear TCP header to read the ports from.
      * The aggregate always fits the v6 payload length here
      * (tot_len <= 65535, ihl >= 20), unlike the v6->v4 direction. */
-    if (nat46_gso_tcp_eligible(skb, SKB_GSO_TCPV4) &&
-        hdr4->protocol == IPPROTO_TCP &&
+    if (hdr4->protocol == IPPROTO_TCP &&
         0 == (ntohs(hdr4->frag_off) & 0x3FFF) &&
         l4_payload_len >= (int)sizeof(struct tcphdr) &&
         skb->len == ntohs(hdr4->tot_len) &&
-        pskb_may_pull(skb, v4packet_l3size + (int)sizeof(struct tcphdr))) {
+        pskb_may_pull(skb, v4packet_l3size + (int)sizeof(struct tcphdr)) &&
+        nat46_gso_tcp_eligible(skb, SKB_GSO_TCPV4)) {
       hdr4 = ip_hdr(skb);
       is_gso_tcp = 1;
       nat46debug(2, "[nat46] GSO TCPv4 passthrough: agg %d segs %u size %u",
@@ -2718,6 +2955,11 @@ int nat46_ipv4_input(struct sk_buff *old_skb) {
     hdr4 = ip_hdr(skb);
     v4packet_l3size = hdr4->ihl << 2;
     l4_payload_len = ntohs(hdr4->tot_len) - v4packet_l3size;
+    /* Reassembly may have swapped in a fresh (non-linear) skb:
+     * re-apply the whole-header linearisation before any write. */
+    if (!pskb_may_pull(skb, v4packet_l3size))
+      goto out;
+    hdr4 = ip_hdr(skb);
     check_for_l4 = 1;
   } else {
     add_frag_header = 1;
@@ -2904,6 +3146,11 @@ int nat46_ipv4_input(struct sk_buff *old_skb) {
     skb->csum_offset = offsetof(struct tcphdr, check);
   }
 
+  /* GSO stamp above (if any) already replaced ip_summed; otherwise
+   * a CHECKSUM_COMPLETE skb->csum still refers to the IPv4 layout
+   * (and csum_start shifted by header_delta): drop it. */
+  nat46_drop_stale_complete_csum(skb);
+
   nat46debug(5, "about to send v6 packet, flags: %02x",  IP6CB(skb)->flags);
   nat46_netdev_count_xmit(skb, indev);
   netif_rx(skb);
@@ -2969,6 +3216,8 @@ use_copy:
     ip6_update_csum(new_skb, hdr6, add_frag_header, v4hdr_saved.saddr, v4hdr_saved.daddr);
 
   hdr6->nexthdr = add_frag_header ? NEXTHDR_FRAGMENT : v4hdr_saved.protocol;
+
+  nat46_drop_stale_complete_csum(new_skb);
 
   nat46debug(5, "about to send v6 packet, flags: %02x",  IP6CB(new_skb)->flags);
   nat46_netdev_count_xmit(new_skb, indev);

@@ -90,6 +90,13 @@ static netdev_tx_t nat46_netdev_xmit(struct sk_buff *skb, struct net_device *dev
 }
 
 void nat46_netdev_count_xmit(struct sk_buff *skb, struct net_device *dev) {
+	/* Legacy struct net_device_stats counters: the increments below
+	 * are deliberately the same non-atomic pattern as
+	 * nat46_netdev_xmit()'s rx counters above. A lost update can only
+	 * skew statistics, never corrupt state. Moving to per-CPU
+	 * get_stats64 counters needs an ndo_get_stats64/ndo_uninit pair
+	 * and a priv-layout change, which is out of proportion (and out
+	 * of the hot-path budget) for this fix; see the review report. */
 	dev->stats.tx_packets++;
 	dev->stats.tx_bytes += skb->len;
 }
@@ -220,16 +227,19 @@ static int nat46_netdev_create(struct net *net, char *basename, struct net_devic
 		goto err;
 	}
 	if (automatic_name) {
-		snprintf(devname, strlen(NETDEV_DEFAULT_NAME)+3, "%s%d", NETDEV_DEFAULT_NAME, netdev_count);
+		/* Buffer is strlen(NETDEV_DEFAULT_NAME)+3+1 (see the
+		 * kmalloc above); passing one less would truncate the
+		 * last digit once netdev_count reaches three figures. */
+		snprintf(devname, strlen(NETDEV_DEFAULT_NAME)+3+1, "%s%d", NETDEV_DEFAULT_NAME, netdev_count);
 		netdev_count++;
 	} else {
 		strcpy(devname, basename);
 	}
 
 #if LINUX_VERSION_CODE <= KERNEL_VERSION(3,17,0)
-	*dev = alloc_netdev(sizeof(nat46_instance_t), devname, nat46_netdev_setup);
+	*dev = alloc_netdev(sizeof(nat46_netdev_priv_t), devname, nat46_netdev_setup);
 #else
-	*dev = alloc_netdev(sizeof(nat46_instance_t), devname, NET_NAME_UNKNOWN, nat46_netdev_setup);
+	*dev = alloc_netdev(sizeof(nat46_netdev_priv_t), devname, NET_NAME_UNKNOWN, nat46_netdev_setup);
 #endif
 	if (!*dev) {
 		pr_err("nat46: Unable to allocate nat46 device '%s'.\n", devname);
@@ -240,8 +250,9 @@ static int nat46_netdev_create(struct net *net, char *basename, struct net_devic
 	dev_net_set(*dev, net);
 	ret = register_netdev(*dev);
 	if(ret) {
-		pr_err("nat46: Unable to register nat46 device.\n");
-		ret = -ENOMEM;
+		/* Keep register_netdev()'s real errno instead of masking
+		 * it as -ENOMEM. */
+		pr_err("nat46: Unable to register nat46 device '%s': %d.\n", devname, ret);
 		goto err_register_dev;
 	}
 
@@ -251,7 +262,13 @@ static int nat46_netdev_create(struct net *net, char *basename, struct net_devic
 	return 0;
 
 err_register_dev:
+	/* nat46_netdev_setup() already attached an instance holding the
+	 * slot's reference. The device was never registered, so there is
+	 * no unregister to do, but the slot reference must still be
+	 * dropped before free_netdev() or it leaks. */
+	netdev_nat46_set_instance(*dev, NULL);
 	free_netdev(*dev);
+	*dev = NULL;
 err_alloc_dev:
 	kfree(devname);
 err:
@@ -280,6 +297,12 @@ static int is_nat46(struct net_device *dev) {
 	}
 	priv = netdev_priv(dev);
 	return (priv && (NAT46_DEVICE_SIGNATURE == priv->sig));
+}
+
+/* Exported for the fastpath binder (nat46-module.c), which must refuse
+ * binding a nat46 device as another device's underlay. */
+int nat46_is_nat46_dev(struct net_device *dev) {
+	return dev ? is_nat46(dev) : 0;
 }
 
 struct net_device *nat46_lookup_dev(struct net *net, char *name, int nat46_only)
@@ -408,45 +431,116 @@ int nat46_configure(struct net *net, char *devname, char *buf) {
 	}
 }
 
+/* Format rule @ipair of @inst into a freshly allocated, NUL-terminated
+ * string sized from snprintf()'s own would-be length (two-pass:
+ * count=0/buf=NULL measures, second call fills). Returns 0 or a
+ * negative errno; on success out/len describe the allocation the
+ * caller must kfree().
+ *
+ * Two passes matter here: the canonical rule is ~227 bytes for a
+ * realistic MAP rule (up to ~310 with maximal fields), well over the
+ * historical NAT46_CFG_BUFLEN=200. Formatting into a fixed 200-byte
+ * buffer truncates, and comparing only the truncated prefix could
+ * match the wrong rule (fields past the cut, e.g. debug, would be
+ * invisible). Sizing from the measured length compares complete
+ * canonical strings, for real rules of any length. */
+static int nat46_get_ipair_config_alloc(nat46_instance_t *inst, int ipair,
+					char **out, int *len)
+{
+	char *buf;
+	int need, written;
+
+	need = nat46_get_ipair_config(inst, ipair, NULL, 0);
+	if (need <= 0)
+		return -EINVAL;
+	buf = kmalloc(need + 1, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	written = nat46_get_ipair_config(inst, ipair, buf, need + 1);
+	if (written != need) {
+		kfree(buf);
+		return -EINVAL;
+	}
+	*out = buf;
+	*len = need;
+	return 0;
+}
+
+/* Returns 0 on success (rule removed), -ENODEV (no such device/instance),
+ * -EINVAL (rule unparseable or not found) or -ENOMEM. The proc writer
+ * propagates this, so `echo remove … > control` failing means the rule
+ * was NOT removed. */
 int nat46_remove(struct net *net, char *devname, char *buf) {
-	int ret = -1;
-	char config_remove[NAT46_CFG_BUFLEN];
+	int ret = -EINVAL;
+	char *config_remove = NULL;
 	struct net_device *dev;
-	nat46_instance_t *nat46;
-	nat46_instance_t *nat46_remove;
-	int result_rem;
+	/* Initialised: the old code tested `if (nat46)` on the
+	 * find_dev()==NULL path, where nat46 was never assigned (UB, and
+	 * a wild release if the garbage happened to be non-NULL). */
+	nat46_instance_t *nat46 = NULL;
+	nat46_instance_t *nat46_remove = NULL;
+	int result_rem = 0;
 	int i;
 
-	if((dev = find_dev(net, devname)) == NULL ||
-	   (nat46 = nat46_get_instance_ref(dev)) == NULL ||
-	   (nat46_remove = alloc_nat46_instance(1, NULL, -1, -1, -1)) == NULL) {
-		if (nat46)
-			release_nat46_instance(nat46);
-		return ret;
+	/* Sequential checks, one reference acquired at a time, so every
+	 * error path below releases exactly what was acquired:
+	 *   dev found          -> no instance reference yet
+	 *   nat46 (ref held)   -> must be released on every later path
+	 *   nat46_remove (ref) -> must be released on every later path */
+	dev = find_dev(net, devname);
+	if (!dev)
+		return -ENODEV;
+
+	nat46 = nat46_get_instance_ref(dev);
+	if (!nat46)
+		return -ENODEV;
+
+	nat46_remove = alloc_nat46_instance(1, NULL, -1, -1, -1);
+	if (!nat46_remove) {
+		ret = -ENOMEM;
+		goto out_release;
 	}
 
-	if(nat46_set_ipair_config(nat46_remove, 0, buf, NAT46_CFG_BUFLEN) < 0) {
-		release_nat46_instance(nat46_remove);
-		return ret;
-	}
+	if(nat46_set_ipair_config(nat46_remove, 0, buf, NAT46_CFG_BUFLEN) < 0)
+		goto out_release;
 
-	result_rem = nat46_get_ipair_config(nat46_remove, 0, config_remove, NAT46_CFG_BUFLEN);
+	ret = nat46_get_ipair_config_alloc(nat46_remove, 0, &config_remove,
+					   &result_rem);
+	if (ret)
+		goto out_release;
+	ret = -EINVAL; /* overwritten with 0 only on an actual match */
+
 	for(i = 0; i < nat46->npairs; i++) {
-		char config[NAT46_CFG_BUFLEN];
-		int result = nat46_get_ipair_config(nat46, i, config, NAT46_CFG_BUFLEN);
+		char *config = NULL;
+		int result = 0;
 
-		if (result_rem == result && strncmp(config_remove, config, result_rem) == 0) {
+		ret = nat46_get_ipair_config_alloc(nat46, i, &config, &result);
+		if (ret)
+			break;
+		if (result == result_rem &&
+		    0 == memcmp(config_remove, config, result_rem)) {
 			nat46_instance_t *nat46_new = alloc_nat46_instance(nat46->npairs-1, nat46, 0, 0, i);
 			if(nat46_new) {
 				netdev_nat46_set_instance(dev, nat46_new);
 				ret = 0;
 			} else {
 				pr_err("Could not remove the rule from device %s\n", devname);
+				ret = -ENOMEM;
 			}
+			kfree(config);
 			break;
 		}
+		kfree(config);
 	}
-	release_nat46_instance(nat46_remove);
+out_release:
+	/* nat46_remove is NULL only on its alloc-failure path; guard
+	 * anyway so no path can release a reference it does not hold.
+	 * nat46's reference is released here on ALL paths past its
+	 * acquisition, including the old code's missing-release
+	 * set_ipair_config() failure path. */
+	kfree(config_remove);
+	if (nat46_remove)
+		release_nat46_instance(nat46_remove);
 	release_nat46_instance(nat46);
 	return ret;
 }

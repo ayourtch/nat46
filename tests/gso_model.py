@@ -390,7 +390,9 @@ GSO_BY_FRAGS = 0xFFFF
 
 def eligible(gso_type, gso_size, fam_bit, ip_summed, csum_offset_ok=True,
              csum_start_ok=True, transport_state="ok", fraglist=False,
-             encap=False, remcsum=False, csum_level=0):
+             encap=False, remcsum=False, csum_level=0,
+             net_off=0, l4_hdr_len=40, csum_start_off=None,
+             tcp_hdr_linear=True, type_width_bits=32):
     # Mirror of nat46_gso_tcp_eligible() after the upload fix:
     #  * FIXEDID (tcp4_gro_complete DF annotation) is accepted only
     #    for fam_bit == SKB_GSO_TCPV4 (v4->v6, where it is dropped);
@@ -401,6 +403,15 @@ def eligible(gso_type, gso_size, fam_bit, ip_summed, csum_offset_ok=True,
     #    validated csum_start (csum_start_ok models that validation:
     #    offset >= network offset and the TCP header within the
     #    linear head). An invalid csum_start still falls back.
+    # Simulate the pre-fix kernel truncation: with type_width_bits=16
+    # the fam_bit/gso_type are narrowed to u16 before any check, so
+    # bits >= 16 (UDP_L4, FRAGLIST) silently disappear. The fixed
+    # kernel uses the full unsigned int (32 bits here).
+    if type_width_bits == 16:
+        gso_type &= 0xffff
+        fam_bit &= 0xffff
+    if csum_start_off is None:
+        csum_start_off = net_off + l4_hdr_len  # exact plain-L4 offset
     if gso_size == 0:
         return False
     if gso_size == GSO_BY_FRAGS:
@@ -417,9 +428,17 @@ def eligible(gso_type, gso_size, fam_bit, ip_summed, csum_offset_ok=True,
     if fraglist or encap or remcsum:
         return False
     if ip_summed == "PARTIAL":
-        return csum_offset_ok and csum_start_ok
+        # exact csum_start == plain L4 offset (not merely >= net hdr),
+        # derived from the actual offset parameters, and the whole
+        # TCP header must be in the linear head
+        return (csum_offset_ok and csum_start_off == net_off + l4_hdr_len
+                and tcp_hdr_linear)
     if ip_summed == "UNNECESSARY":
-        return csum_level == 0
+        # transport_header is repaired to the exact L4 offset, but
+        # only when the TCP header is linear; otherwise fallback
+        # (which now also repairs transport_header before segmenting
+        # and unlinks segments with skb_mark_not_on_list()).
+        return csum_level == 0 and tcp_hdr_linear
     return False
 
 
@@ -447,9 +466,37 @@ for tstate in ("unset", "stale"):
                    "gso_type": SKB_GSO_TCPV4 | SKB_GSO_TCP_FIXEDID}),
        f"PARTIAL with transport_header {tstate} + valid csum_start eligible (v4)")
     ck(not eligible(**{**base4, "transport_state": tstate,
-                       "csum_start_ok": False,
+                       "csum_start_off": 999,
                        "gso_type": SKB_GSO_TCPV4 | SKB_GSO_TCP_FIXEDID}),
        f"PARTIAL with transport_header {tstate} + invalid csum_start -> fallback")
+# Exact csum_start: ext-header/other offset (>= net hdr but != L4) rejects.
+ck(not eligible(**{**base, "csum_start_off": 48}),
+   "fallback: csum_start after ext header (48 != net_off+40)")
+ck(not eligible(**{**base4, "gso_type": SKB_GSO_TCPV4, "net_off": 0,
+                   "l4_hdr_len": 24, "csum_start_off": 20}),
+   "fallback: v4 csum_start at ihl=20 while ihl*4=24 (options)")
+ck(eligible(**{**base4, "gso_type": SKB_GSO_TCPV4, "net_off": 0,
+                "l4_hdr_len": 24, "csum_start_off": 24}),
+   "v4 csum_start exactly at ihl*4=24 eligible")
+ck(not eligible(**{**base, "ip_summed": "UNNECESSARY", "tcp_hdr_linear": False}),
+   "fallback: UNNECESSARY with non-linear TCP header")
+ck(eligible(**{**base, "ip_summed": "UNNECESSARY", "transport_state": "unset"}),
+   "UNNECESSARY + unset transport_header repaired from exact L4 offset")
+# Full-width gso_type: UDP_L4 bit combined with TCPV6 must reject
+# (a u16 truncation would have dropped bit 17 and accepted it).
+ck(not eligible(**{**base, "gso_type": SKB_GSO_TCPV6 | SKB_GSO_UDP_L4}),
+   "fallback: TCPv6|UDP_L4 (full-width gso_type)")
+ck(not eligible(**{**base, "gso_type": SKB_GSO_TCPV6 | SKB_GSO_FRAGLIST}),
+   "fallback: TCPv6|FRAGLIST (full-width gso_type)")
+# Discriminating width test: the same aggregates MUST be (wrongly)
+# accepted by the u16-truncating pre-fix model and rejected by the
+# fixed full-width model.
+for extra_bit, nm in ((SKB_GSO_UDP_L4, "UDP_L4"), (SKB_GSO_FRAGLIST, "FRAGLIST")):
+    agg = SKB_GSO_TCPV6 | extra_bit
+    ck(eligible(**{**base, "gso_type": agg, "type_width_bits": 16}),
+       f"pre-fix u16 model wrongly accepts TCPv6|{nm} (test sensitivity)")
+    ck(not eligible(**{**base, "gso_type": agg, "type_width_bits": 32}),
+       f"fixed model rejects TCPv6|{nm}")
 for bad, kw in [
         ("DODGY", {"gso_type": SKB_GSO_TCPV6 | SKB_GSO_DODGY}),
         ("FIXEDID on v6->v4", {"gso_type": SKB_GSO_TCPV6 | SKB_GSO_TCP_FIXEDID}),
@@ -460,7 +507,7 @@ for bad, kw in [
         ("NONE summed", {"ip_summed": "NONE"}),
         ("COMPLETE summed", {"ip_summed": "COMPLETE"}),
         ("bad csum_offset", {"csum_offset_ok": False}),
-        ("bad csum_start", {"csum_start_ok": False}),
+        ("bad csum_start", {"csum_start_off": 999}),
         ("fraglist skb", {"fraglist": True}),
         ("encapsulation", {"encap": True}),
         ("remcsum", {"remcsum": True}),

@@ -41,21 +41,26 @@ toolchain. Relevant kernel config: `CONFIG_HZ=100`, `CONFIG_LOCALVERSION=""`, `C
 
 ## 2. Host-tools container
 
-Save the previous section's Dockerfile as `$WORK/container/Dockerfile`, then:
+`container/Dockerfile` in this repository (present in the worktree; untracked until the
+branch is committed) is the exact recipe used (Debian 12 slim +
+build-essential, flex/bison, ncurses/openssl/zlib/elf dev headers, python3, patch, zstd, git,
+etc.); previously it only existed as `$WORK/container/Dockerfile` on the build host. Either way:
 
 ```sh
-docker build -t nat46-sdk-build "$WORK/container"
+docker build -t nat46-sdk-build -f container/Dockerfile container/   # from the repo root
+# historically, with the file copied to $WORK/container/Dockerfile:
+# docker build -t nat46-sdk-build "$WORK/container"
 ```
 
-`container/Dockerfile` in this repository is the exact recipe used (Debian 12 slim + build-essential,
-flex/bison, ncurses/openssl/zlib/elf dev headers, python3, patch, zstd, git, etc.).
-
-The runner (`scripts/run-in-sdk.sh` here, copy to `$WORK/run-in-sdk.sh` and make executable) maps
-`$WORK` to `/work` inside the container, uses uid/gid 1000 so no root-owned files appear, and passes
-all arguments to `make`:
+The runner (`scripts/run-in-sdk.sh` in this repo) resolves the Dockerfile in this order:
+`$DOCKERFILE` → `<repo>/container/Dockerfile` → `$WORK/container/Dockerfile`, and builds the
+`nat46-sdk-build` image automatically if it is missing (override with `IMAGE=`, `DOCKER_BIN=`,
+`DOCKER_USER=`). It maps `$WORK` to `/work` inside the container, uses uid/gid 1000 so no
+root-owned files appear, and executes its arguments **as the container command** (it does not
+prepend `make` — the caller supplies the command, e.g. `make defconfig`):
 
 ```sh
-./run-in-sdk.sh make defconfig
+WORK="$WORK" scripts/run-in-sdk.sh make defconfig
 ```
 
 `make defconfig` is **mandatory**: without `.config` the target drops into interactive `menuconfig`
@@ -99,17 +104,37 @@ rm -f "$WORK/sdk/package/kernel/nat46/patches/"*.patch
 ./run-in-sdk.sh make -j4 package/kernel/nat46/compile
 ```
 
+> **Which Makefile?** `nat46/Makefile` in this repo is the *upstream* package Makefile
+> (as shipped for a standalone build; `PKG_VERSION:=0000000`) — **do not pin versions
+> there**. The pin above goes in the **OpenWrt SDK's**
+> `$WORK/sdk/package/kernel/nat46/Makefile`. `scripts/build-patched.sh` automates exactly
+> that pinning (and refuses to run `MODE=legacy` on a non-stock SDK Makefile).
+
 Stock build (no patches, for comparison): `./run-in-sdk.sh make -j4 package/kernel/nat46/compile`
 with the unmodified OpenWrt Makefile. Note: the compile also builds the whole
 `package/kernel/linux` dependency (the slow part, ~3 min on 12 cores). The stock `.apk`
 produced with `-r1` is byte-identical to the package installed on the validated device;
-the fork-pinned merge build is `-r9` (not built yet; `-r8`/`b750caa` remains installed).
+the fork-pinned merge build would be `-r9` (**not built**; `-r8`/`b750caa` remains installed
+and is the newest hardware-validated artefact).
 
-Legacy alternative (pre-merge base): `scripts/build-patched.sh` copies
-`patches/04923c5/00*.patch` (001–004, 006, 007, unchanged) into
-`$WORK/sdk/package/kernel/nat46/patches/` and sets `PKG_RELEASE:=2` before the
-`KernelPackage` eval; it builds against the stock `04923c51` source. `patches/README.md`
-explains both bases.
+`scripts/build-patched.sh` (env-driven, run from the workstation) implements the pinning
+above and the historical alternatives. Modes (`MODE=`, default `fork`):
+
+| Mode | Source pinned in the SDK Makefile | `PKG_RELEASE` | Notes |
+|---|---|---|---|
+| `fork` (default) | this fork at `FORK_VERSION` (default: repo `HEAD`); `FORK_URL` default `https://github.com/tosomax/nat46.git`, `PKG_MIRROR_HASH:=skip`, patches dir emptied | 9 (`PKG_RELEASE=`) | **Committed code only** — the script warns loudly if the repo is dirty. On `fix/nat46-robustness` HEAD is still `f0cb461` (pre-fix), so this mode does **not** include the branch fixes. |
+| `local` | one-commit snapshot of the *working tree* in `$WORK/local-src/nat46`, used as a `file:///work/local-src/nat46` git source (the script computes the path from the `$WORK`-relative snapshot location — `$WORK` is mounted at `/work` in the container — and refuses if the snapshot is not under `$WORK`) | 9 | Intended for uncommitted branch fixes (unlike `fork`, it includes them). Still unproven end-to-end: no real SDK build of the branch has been run yet. |
+| `legacy` | stock `04923c51`, with `patches/04923c5/00*.patch` (001–004, 006, 007) copied in | 2 (`LEGACY_PKG_RELEASE=`) | Refuses a non-stock SDK Makefile instead of silently building the wrong source. Historical reproduction path only (see `patches/README.md` for what the legacy series lacks vs upstream). |
+
+Common behaviour: optional `SDK_SHA256=` verification of a tarball already in `$WORK/dl`;
+`$WORK/artifacts/$MODE/` (`OUTDIR`) is **removed and recreated before the build**, so stale
+artefacts cannot satisfy this run's checks; mandatory `make defconfig` when
+`$WORK/sdk/.config` is absent. After compiling, the script **requires** both `nat46.ko` and a
+`kmod-nat46*.apk` in `OUTDIR` (missing either fails the run) and checks the built module's
+vermagic against `EXPECTED_VERMAGIC` (default `6.12.112 SMP mod_unload aarch64`,
+`EXPECTED_KERNEL=` overrides the release part; mismatch fails). A `-r9` package of the
+robustness fixes has **not** been built, has no hash to record here, and must not be given an
+invented version string — the process above is the validatable path to one.
 
 Useful sanity checks before building — verify the patches still apply on fresh trees:
 
@@ -134,7 +159,7 @@ Expected metadata (`modinfo` on the built module / `apk adbdump` on the package)
 | `uname -r` / kernel release | `6.12.112` |
 | `modinfo -F vermagic` | `6.12.112 SMP mod_unload aarch64` |
 | `modinfo -F depends` | `nf_defrag_ipv6` |
-| apk name/version | `kmod-nat46-6.12.112.2026.12.14~51e27ad-r9` (new pin, not yet built; installed: `-r8`/`b750caa`; historical r6: `~04923c51-r6`) |
+| apk name/version | installed: `kmod-nat46-6.12.112.2026.12.13~b750caab-r8`; a future fork-pinned `-r9` (e.g. `~51e27ad-r9`) is **not built yet**; historical r6: `~04923c51-r6` |
 | apk kernel dependency | `kernel=6.12.112~f0a7348f9cb959e1bf4d0447669b031e-r1` |
 | apk arch | `aarch64_cortex-a53` |
 | apk files | `etc/modules.d/33-nat46`, `lib/apk/packages/kmod-nat46.list`, `lib/modules/6.12.112/nat46.ko` |
@@ -156,9 +181,12 @@ toolchain/SDK extraction and on strip settings; **always recompute for your own 
 The `-r8` rows were built and verified on 2026-12-13, then installed on a
 GL-MT6000 (kernel 6.12.112) after a volatile tmpfs load and a 20 min soak with
 0 warnings; the module was verified again after reboot and a paired A/B against
-the pre-merge `r6` build showed no measurable difference (see
-`docs/UPSTREAM-SYNC.md`). The r6 rows above stay as the historical pre-merge
-reference.
+the pre-merge `r6` build showed no measurable difference (numbers declassified in
+`docs/BENCHMARKS.md`). The r6 rows above stay as the historical pre-merge
+reference. **Branch note:** the `fix/nat46-robustness` fixes have local/SDK-level
+evidence only (cross-build of the netdev/module changes, userspace models, script
+dry-runs); there is no branch artefact, hash or `-r9` package yet and nothing from
+the branch has been loaded on hardware.
 
 `modinfo` comparison against a stock device (read-only check) must show identical vermagic, depends,
 `.ko` size and apk kernel version/arch; a kmod with a different vermagic can be accepted by `apk` and

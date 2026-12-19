@@ -1,5 +1,15 @@
 # Blind panel — comparative synthesis
 
+> **⚠ Not evidence — historical, orphaned until now.** This file records a
+> pre-implementation panel of five independent reviewers' *proposals*. It was
+> not linked from the layout/README until the link was added in README
+> "Known limits" (the layout listing itself is inside a code fence), and
+> is referenced only so it is not mistaken for measurement or validation data. Convergence of opinions is
+> not a result: the measured claims live in `docs/BENCHMARKS.md`, and several
+> statements below ("GSO deferred", "single-pass hook not adopted") were
+> **superseded** by P4/P6, which were in fact implemented and measured. Read
+> it as design history only.
+
 Five independent reviewers were asked, without seeing each other's answers, for the five patches
 they would write to reduce nat46 CPU cost on this target. Their raw reports are intentionally **not**
 included here; this is the comparison used to choose the adopted stack.

@@ -15,6 +15,7 @@ typedef uint16_t __sum16;
 typedef uint32_t __be32;
 typedef uint16_t u16;
 typedef uint32_t u32;
+typedef uint32_t __u32;
 
 static __sum16 csum16_upd(__sum16 csum, u16 old, u16 new) {
   u32 s;
@@ -66,6 +67,47 @@ static __sum16 csum_ipv6_remagic(const struct in6_addr *saddr,
   csum = csum16_upd(csum, 0, len1);
   csum = csum16_upd(csum, 0, len0);
   return csum;
+}
+
+static __sum16 csum_ipv6_unmagic(const struct in6_addr *saddr,
+                                 const struct in6_addr *daddr, __u32 len,
+                                 unsigned short proto, __sum16 csum) {
+  u16 *pdata;
+  int i;
+  u16 len0, len1;
+  pdata = (u16 *)saddr;
+  for (i = 0; i < 8; i++) csum = csum16_upd(csum, *pdata++, 0);
+  pdata = (u16 *)daddr;
+  for (i = 0; i < 8; i++) csum = csum16_upd(csum, *pdata++, 0);
+  csum = csum16_upd(csum, htons(proto), 0);
+  len1 = htons((len >> 16) & 0xffff);
+  len0 = htons(len & 0xffff);
+  csum = csum16_upd(csum, len1, 0);
+  csum = csum16_upd(csum, len0, 0);
+  return csum;
+}
+
+static __sum16 csum_tcpudp_remagic(__be32 saddr, __be32 daddr, u32 len,
+                                   unsigned char proto, __sum16 csum) {
+  u16 *pdata;
+  u16 len0, len1;
+  pdata = (u16 *)&saddr;
+  csum = csum16_upd(csum, 0, *pdata++);
+  csum = csum16_upd(csum, 0, *pdata++);
+  pdata = (u16 *)&daddr;
+  csum = csum16_upd(csum, 0, *pdata++);
+  csum = csum16_upd(csum, 0, *pdata++);
+  csum = csum16_upd(csum, 0, htons(proto));
+  len1 = htons((len >> 16) & 0xffff);
+  len0 = htons(len & 0xffff);
+  csum = csum16_upd(csum, 0, len1);
+  csum = csum16_upd(csum, 0, len0);
+  return csum;
+}
+
+/* kernel nat46_csum16_to_v4(): never applied to PARTIAL seeds */
+static __sum16 nat46_csum16_to_v4(__sum16 csum) {
+  return csum == 0 ? (__sum16)0xffff : csum;
 }
 
 /* ---- reference full recomputation ---- */
@@ -191,7 +233,7 @@ int main(void) {
   /* ICMP: IPv4 has no pseudoheader; only add the IPv6 one. Also model
    * nat46_fixup_icmp() type/code/pointer/MTU edits with csum16_upd(). */
   for (i = 0; i < 5000; i++) {
-    uint8_t words[4];
+    uint16_t words[4]; /* was uint8_t: word values were truncated to their low byte */
     unsigned w;
     len = 8 + (rand() % 300);
     rand_bytes(s4, 4); rand_bytes(d4, 4);
@@ -212,13 +254,41 @@ int main(void) {
     for (w = 0; w < 4; w++) {
       if (w == 1) continue;
       uint16_t nw = ((uint16_t *)l4)[w];
-      c4 = csum16_upd(c4, htons(words[w]), nw);
+      /* words[] holds raw host reads of the wire bytes (csum16_upd space); htons() here double-swapped the old word and failed case 0 on LE hosts */
+      c4 = csum16_upd(c4, words[w], nw);
     }
     memcpy(&bs4, s4, 4); memcpy(&bd4, d4, 4);
     got = csum_ipv6_remagic(&s6, &d6, len, 58, c4);
     expect = ref_v6(&s6, &d6, 58, len, l4);
     ck(got == expect, "ICMP pseudoheader add + fixup delta", i);
   }
+  /* v6 -> v4: unmagic + remagic + zero normalisation */
+  for (i = 0; i < 20000; i++) {
+    __be32 s4b, d4b;
+    proto = (i & 1) ? IPPROTO_TCP : IPPROTO_UDP;
+    len = 20 + (rand() % 1000);
+    rand_bytes(s4, 4); rand_bytes(d4, 4);
+    rand_bytes((uint8_t *)s6.s6_addr, 16); rand_bytes((uint8_t *)d6.s6_addr, 16);
+    rand_bytes(l4, len);
+    {
+      unsigned ckoff = (proto == IPPROTO_TCP) ? 16 : 6;
+      memset(l4 + ckoff, 0, 2);
+    }
+    c4 = ref_v6(&s6, &d6, proto, len, l4);
+    if (proto == IPPROTO_UDP && (c4 == 0 || c4 == 0xffff))
+      continue;
+    memcpy(&s4b, s4, 4); memcpy(&d4b, d4, 4);
+    got = nat46_csum16_to_v4(csum_tcpudp_remagic(s4b, d4b, len, proto,
+                             csum_ipv6_unmagic(&s6, &d6, len, proto, c4)));
+    expect = ref_v4(s4, d4, proto, len, l4);
+    ck(got != 0, "v6->v4 result never 0x0000", i);
+    ck(got == expect || ((got == 0xffff || got == 0) && (expect == 0xffff || expect == 0)),
+       "v6->v4 incremental vs full recompute", i);
+  }
+  printf("v6->v4 random cases: %lu passed\n", checks);
+  ck(nat46_csum16_to_v4(0) == 0xffff, "zero normalised to 0xffff", 0);
+  ck(nat46_csum16_to_v4(0xffff) == 0xffff, "0xffff unchanged", 0);
+
   printf("ICMP cases: %lu total checks passed\n", checks);
   printf("ALL OK (%lu checks)\n", checks);
   return 0;

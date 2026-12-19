@@ -2,7 +2,20 @@
 
 All measurements were taken on the same GL-MT6000 running OpenWrt 25.12.6 / kernel 6.12.112 with
 MAP-T (`map-wan6_4`). No benchmark was run from this repository; the raw samples live outside the
-repo and are summarised here.
+repo and are summarised here, and **none of the numbers below is recomputed by a script in CI**
+(CI runs the unit/KVM models, not these rigs).
+
+**Wire vs payload — read this first.** Sections are labelled by the byte basis of their
+core-s/GB denominator, and the bases are **not interchangeable**: the paired line-rate test
+(2026-12-12, P5+P6) is **wire-based** (`eth1` RX byte counters, Ethernet/IP headers included).
+The single-flow sections (historical bench3 A/B, GSO evolution, r5 battery) used bytes
+transferred by `curl`, so they are **plausibly payload-based** (application bytes); the
+original script/raw data are outside this repo, so the exact basis **cannot be verified from
+the repo** — treat those rows as payload-based only as the most plausible reading, never
+convert them silently. The `x1.046` payload estimate in
+`scripts/parse-core-s.py` (payload ≈ wire/1.046) is a **plausible but unverifiable** factor
+tied to an assumed header overhead share; it is an estimate, not a measurement, and is
+labelled as such wherever it appears.
 
 ## Method
 
@@ -114,7 +127,13 @@ classic GRO aggregates (`TCPVx[+ECN]`, `CHECKSUM_PARTIAL`) arrive whole and are 
 once — that is the configuration behind the v1/v2 rows above. See `docs/GSO-NOTES.md` and
 `scripts/10-nat46-gro-fraglist`.
 
-## Single-pass download — official r5 battery (P5, patch 006)
+## Single-pass download — official r5 battery (P5, patch 006) — HISTORICAL, superseded
+
+> **Status of this section:** historical single-flow battery, plausibly payload-based.
+> Its headline P5 effect (−13 %, below) is **not confirmed** by the later paired
+> wire-based A/B (P5 alone: +1.2 %, ns; P5+P6: −6.1 %). Do not cite −13 % as the P5
+> result; the paired section at the end of this file supersedes it. The rows are kept
+> unchanged for the record.
 
 This section supersedes the provisional 3-run single-pass row previously reported here. The
 numbers below are the official battery run on 2026-12-12 against the definitively installed
@@ -135,12 +154,14 @@ download with the IPv6 giro skipped, while superpackets keep the patch-004 xmit 
 | Stock, verified pure, single-flow (reference, same harness) | 5 | 407 ± 38 Mbps | 95 % ± 14 % | 140 % (max 172 %) | 18.7 ± 1.5 core-s/GB | — (reference) |
 | GSO v2, final patch 004, single-flow (previous session, binding n/a) | 5 | 686 ± 82 Mbps | 85 % | 126 % | 10.3 ± 0.9 core-s/GB | −45 % vs stock |
 | r5 single-pass **OFF**, single-flow (same build, binding removed) | 5 | 687 Mbps | 87 % ± 14 % | 131 % (max 162 %) | 10.2 ± 0.9 core-s/GB | −45 % vs stock |
-| r5 single-pass **ON**, single-flow (same build, binding on) | 5 | 773 Mbps | 87 % ± 21 % | 121 % (max 143 %) | **8.9 ± 1.1 core-s/GB** | **−13 % vs OFF (same build)**; −52 % vs stock |
+| r5 single-pass **ON**, single-flow (same build, binding on) | 5 | 773 Mbps | 87 % ± 21 % | 121 % (max 143 %) | 8.9 ± 1.1 core-s/GB | −13 % vs OFF (historical, superseded — see below); −52 % vs stock (plausibly payload-based) |
 | r5 single-pass ON, multi-stream (4 connections) | 5 | 873 ± 28 Mbps | 101 % ± 11 % | 140 % (max 153 %) | 9.2 ± 0.7 core-s/GB | — |
 | r5 upload probe (2 connections, Cloudflare) | 3 | ~260 Mbps | 49–56 % | — | 17–20 core-s/GB | n/a (line-limited, see below) |
 
-The same-build A/B is the headline single-pass result: **8.9 ± 1.1 vs 10.2 ± 0.9 core-s/GB,
-−13 %**, toggling only the binding in one session. The OFF row also agrees within noise with
+In its session the same-build A/B read 8.9 ± 1.1 vs 10.2 ± 0.9 core-s/GB (−13%, toggling
+only the binding). **This is no longer the headline:** the paired wire-based test below did
+not confirm a P5-only gain, and block-ordered/single-session batteries of this era were later
+shown to be confounded by a monotonic time trend (last block always won). The OFF row also agrees within noise with
 the earlier GSO v2 row (10.3 ± 0.9 core-s/GB, different session/module), which is the expected
 sanity check: with no binding, r5 should cost what patch 004 alone cost. Against verified
 stock (18.7 ± 1.5) the ON row is −52 %. Read this with the same discipline as the GSO rows:
@@ -159,6 +180,22 @@ warning/oops) are listed in `docs/SINGLE-PASS.md`; the remaining robustness item
 `docs/ROBUSTNESS-TODO.md`.
 
 ## Caveats
+
+* **Install-time observations, declassified (not evidence):** at the `-r8`/`b750caa`
+  install on 2026-12-13 single steady-state values were reported (5.57 core-s/GB at
+  ~974 Mbps after reboot; a module-swap parity pair 6.63/6.76 vs 6.91/6.46 core-s/GB at
+  ~978 Mbps). They carry **no n, no CI, no stated method/window and no raw data in this
+  repo**, are absent from the batteries above, and are inconsistent in scale with the
+  paired wire-based rows. They are recorded here only so the numbers are not quoted
+  elsewhere as results; the "~19 → 5.57 core-s/GB" headline derived from them is
+  **withdrawn**. The credible figures are stock 18.7 → P1–P4 10.3 core-s/GB single-flow
+  (≈ −45 %, plausibly payload-based) and paired P5+P6 8.76 vs 9.33 (−6.1 %, wire-based).
+* **"Line rate" wording:** the paired test's ~880 Mbps aggregate / ~960 Mbps in selected
+  windows are rates *observed in intervals above the 500 Mbps selection threshold* on a
+  1 Gbps line, not a proof of sustained line rate; and core-s/GB itself varies with the
+  achieved rate (smaller GRO aggregates at lower rates cost more per byte).
+* **Payload factor:** see the wire-vs-payload note at the top — the 4.6 % (`x1.046`)
+  payload estimate is plausible, not verified, and raw data are outside this repo.
 
 * **Different servers/directions:** download used OVH, upload used Cloudflare. Throughput numbers
   depend on remote load, peering, TCP congestion state and Cloudflare rate limiting (429 responses
@@ -220,9 +257,13 @@ variant, because of a monotonic time trend. The valid comparison toggles the fas
 the same build**, every run, alternating the order.
 
 * Traffic: 8 parallel HTTP streams to an Ookla server (`/download?size=2G`), ~880 Mbps aggregate
-  and ~960 Mbps in the full windows; single server, same client.
-* Measurement: 1 s sampler on the router (`/proc/stat` + `eth1` rx_bytes); core-s/GB computed
-  only over the intervals with `eth1` RX > 500 Mbps, so no clock alignment is needed.
+  and ~960 Mbps in the selected full windows (intervals above the 500 Mbps threshold — an
+  observed rate, not a line-rate guarantee); single server, same client.
+* Measurement: 1 s sampler on the router (`/proc/stat` + `eth1` rx_bytes); **wire-based**
+  core-s/GB (headers included) computed only over the intervals with `eth1` RX > 500 Mbps,
+  so no clock alignment is needed. `scripts/parse-core-s.py` additionally prints a payload
+  estimate (payload ≈ wire/1.046, hence core-s/GB(payload) = core-s/GB(wire) × 1.046) — an
+  unverified estimate, see the note at the top.
 * Design: same module, `wan`/`nowan` binding toggled every run, order alternated; 6+6 pairs on
   the 007 build and 6 on the P5-only build.
 
@@ -254,10 +295,14 @@ blocks were rate and batch artifacts, not a module effect.
 
 ## Reproducing the measurement
 
-`scripts/bench.sh` and `scripts/sampler.sh` are copied from the measurement rig; point them at your
-own router and endpoints, use the same window length for both variants, and compute core-s/GB from
-`/proc/stat` deltas with the kernel's actual `CONFIG_HZ`. Do not compare numbers from different
-endpoints or different window lengths.
+`scripts/bench.sh` (now using `scripts/sampler-v2.sh` + `scripts/parse-core-s.py`, bytes
+measured from curl's own counters) and `scripts/bench-paired.sh` are the current rigs; point
+them at your own router and endpoints, use the same window length for both variants, and
+compute core-s/GB from `/proc/stat` deltas with the kernel's actual `CONFIG_HZ`. State the
+byte basis (wire vs payload) with every number. Do not compare numbers from different
+endpoints or different window lengths. The historical single-flow rigs behind the rows above
+(`singleflow-v4.sh` shape) are **not** in this repo; their raw output is outside it and is
+not regenerated by CI.
 
 For the GSO single-flow rows, reproduce the same shape: start the `/proc/stat` sampler on the
 router, wait ~2 s of pre-roll, run one `curl -4` TCP download for ~12 s from an unthrottled

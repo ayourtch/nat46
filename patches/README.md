@@ -13,6 +13,68 @@ Verified on 2026-12-14: on a clean `14efd84` checkout,
 `git apply --check patches/upstream-master/14efd84-perf.patch` passes, and after
 applying it the `nat46/` tree is identical to HEAD's `nat46/`.
 
+## Legacy series (`04923c5/`) diverges from upstream — read before use
+
+The `04923c5/` series (`001`–`004`, `006`, `007`) is kept verbatim for
+reproducing the historical build against the stock OpenWrt 25.12.6
+`kmod-nat46` source. It is based on upstream `04923c51` (2025-04-23).
+Verified by applying the series to a clean `04923c51` checkout: most
+later upstream hardening is **already covered in equivalent form** by
+the fork's P2/P3 patches, and only the following divergences are real:
+
+**Missing from the legacy series:**
+
+* `bcbd3e3` — require `CAP_NET_ADMIN` for `/proc/net/nat46/control`
+  writes; the legacy base lets any writer issue control commands.
+* `927d60f` — bounds checking of `v6_pref_len`/`v4_pref_len`/`ea_len`/
+  `psid_offset` during rule parsing; the legacy parser accepts
+  out-of-range lengths.
+* `b983bab` — ICMPv6 parameter-pointer fixup in
+  `nat46_fixup_icmp_parameterprob`/`nat46_fixup_icmp_dest_unreach`
+  (the `FIXME`s remain in the legacy base).
+* `795210f` — `is_nat46()` OOB guard: refuse devices whose
+  `netdev_ops` is not nat46's before touching `netdev_priv()`
+  (recent kernels allocate no priv slack for `sizeof_priv == 0`
+  devices such as `lo`, so the unconditional priv access is a KASAN
+  out-of-bounds read on module unload/lookup). The legacy
+  `is_nat46()` dereferences the priv unconditionally.
+* `bff2c2a` — netns field spelling: the legacy series still sets
+  `dev->netns_local` for kernels `< 6.15.0` with no `netns_immutable`
+  branch, so on 6.12.114+ (where the rename backport removed the old
+  field) it is a **build failure**, not merely a weaker gate.
+* `1aca482` — DS-field translation in both directions (ignore
+  TOS/traffic class together via `ip_tos_ignore`). The legacy base's
+  v6→v4 direction leaves TOS = 0; that behaviour comes from the
+  `04923c5` base, not from this fork's patches.
+* Cosmetics only (no behaviour change, listed for completeness):
+  `42d5da5` — replace `printk` with `pr_*` macros (the legacy tree
+  still has bare `printk` in `nat46-glue.c`/`nat46-module.c`/
+  `nat46-netdev.c`); `adb2f72` — `pairs[0]` → `pairs[]` flexible
+  array member in `nat46_instance_t` (silences a spurious UBSAN
+  complaint; the legacy header still declares `pairs[0]`).
+
+**Already covered by the legacy series (equivalents of upstream fixes
+landed in `04923c5..14efd84`), so do not list them as missing:**
+
+* Inner-packet minimum-length and ICMPv6 error checks
+  (`f2bb2eb`/`7314a17`/`f1ee869`/`daa43c1` equivalents, in patch 003 —
+  note upstream `47e678b` was reverted by `76e247f` and replaced by
+  `7314a17`).
+* IPv4 header-growth sizing from the actual IHL
+  (`5d81428`/`ea5d7bd` equivalents: `header_len` vs `tot_len`/`skb->len`
+  validation, signed `header_delta`, `dev_kfree_skb_any`; patches 001/003).
+* Instance lookup/swap serialization, publish-config-only-after-parse,
+  and the RCU-protected config dump (`1647445`/`9d951fc`/`14efd84`
+  equivalents in RCU form; patches 002+003).
+
+Do not build a new deployment from the legacy series expecting the
+missing items above. **The recommended source is the consolidated
+upstream-master base** (`patches/upstream-master/14efd84-perf.patch`,
+or better the fork pin below at the merged commit), which contains
+the upstream fixes plus the fork's performance work. The legacy
+series is retained only so the historical `-r6` artifact remains
+reproducible; it is not regenerated here.
+
 ## Recommended: pin the fork instead of re-applying patches
 
 Preferred over either patch series: point the OpenWrt `kmod-nat46` package at

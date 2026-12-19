@@ -1,4 +1,13 @@
-# Upstream sync — 2026-12-13
+# Upstream sync — 2026-12-13 (updated for the robustness branch)
+
+> **Current state:** `-r8` (`b750caa`, 2026-12-13) is the newest build **validated on
+> hardware and installed**. HEAD (`f0cb461`) is equivalent to `b750caa` for `nat46/`
+> (the 2026-12-14 sync in `51e27ad` is comment-only there), so that merge needs no
+> separate hardware load. The worktree branch `fix/nat46-robustness` carries
+> uncommitted robustness fixes with local/SDK-level evidence only — **no `-r9`
+> package has been built**, nothing from the branch has been loaded on hardware, and
+> its fixes must go through §"Build verification" + the staged test before any claim
+> beyond "tested locally" (see `docs/ROBUSTNESS-TODO.md`).
 
 Merge of upstream/master into this fork, merge commit
 `b750caab3a2d2d330917cf257ba5a2ae89c94ee2` (2026-12-13), followed by the
@@ -24,8 +33,10 @@ reintroduced, and `nat46-core.h` declares no dead prototypes):
 Build verified 2026-12-14 (SDK, kernel 6.12.112, `-Wall -Werror`): exit 0,
 `vermagic: 6.12.112 SMP mod_unload aarch64`; `tests/*.py` pass. **The artifact
 installed on the router remains `-r8` (merge `b750caa`, validated on hardware
-2026-12-13); this new merge has not been loaded on hardware yet** — installing
-it needs a `-r9` rebuild of the fork pin (see `docs/BUILD.md` §3).
+2026-12-13).** This merge itself has not been loaded on hardware *as a separate
+artefact*, but it is comment-only for `nat46/` against `b750caa` (see the state
+note at the top), so functionally `-r8` covers it; a `-r9` rebuild would only be
+needed to ship the robustness-branch fixes (see `docs/BUILD.md` §3).
 
 Disposition of all 27 upstream commits (`04923c5..bcbd3e3`, chronological):
 
@@ -98,11 +109,12 @@ known `STAGING_DIR` notice.
 
 `vermagic: 6.12.112 SMP mod_unload aarch64`, `depends: nf_defrag_ipv6`.
 Status: **validated on hardware (2026-12-13)** — volatile load from tmpfs followed by a 20 min
-soak (0 warnings), a paired A/B against the pre-merge `r6` build on the same session
-(`r6` 6.63/6.76 vs merged 6.91/6.46 core-s/GB at ~978 Mbps with the v4 flowtable: no measurable
-difference), then installed persistently as `-r8` and verified after reboot
-(`wan6_4` up, CE route, fastpath rebind at 21.9 s, 0 warnings, 5.57 core-s/GB at 974 Mbps in
-steady state).
+soak (0 warnings), a module-swap A/B against the pre-merge `r6` build on the same session
+reported as parity, then installed persistently as `-r8` and verified after reboot
+(`wan6_4` up, CE route, fastpath rebind at 21.9 s, 0 warnings). The single-number values
+reported at install (5.57 core-s/GB at 974 Mbps; 6.63/6.76 vs 6.91/6.46 at ~978 Mbps) had
+no n/CI/method/raw data in this repo and are **declassified to anecdotal observations** in
+`docs/BENCHMARKS.md` — they are not evidence and support no "~19 → 5.57" headline.
 
 Staged load on OpenWrt 25.12.6: `/sbin/insmod` is `kmodloader` and resolves modules **by name**
 inside `/lib/modules/<version>/`, so `insmod /tmp/foo.ko` fails with `Failed to find foo`. To load
@@ -120,3 +132,12 @@ delete the file afterwards — the module stays in RAM and the persistent file i
 * Behaviour deltas vs the pre-merge fork: non-zero inner IPv4 ID for ICMPv6
   errors, DS byte copied v6→v4 unless `ip_tos_ignore=1`, `/proc` writes need
   `CAP_NET_ADMIN`.
+* **Robustness branch (`fix/nat46-robustness`, uncommitted, not on hardware):**
+  kernel fixes (IPv4 header linearisation, stale `CHECKSUM_COMPLETE` drop,
+  `0 → 0xffff` normalisation, stricter GSO eligibility, fastpath local-destination
+  exclusion, binding re-validation/`-EBUSY`/rename handling, `/proc` error
+  propagation and `# fastpath …` status, `remove` fix) plus script/harness/CI
+  hardening (safe-default `rx-gro-list`, assertive `check-snapshot.sh`,
+  kmodloader-aware `staged-test.sh`, `badcsum` KVM case). Evidence so far is
+  local/SDK only; hardware validation is still owed (see
+  `docs/ROBUSTNESS-TODO.md`).

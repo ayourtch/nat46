@@ -8,12 +8,17 @@ is executed by this repository.
 Replace the example LAN address with your own if needed; `192.168.1.1` is used as the generic
 gateway/router address throughout.
 
-> **Status note (2026-12-13):** the pin/version facts below (stock `04923c51` package,
-> r1/r6 builds) describe the pre-merge state. The upstream-sync merge `b750caa`
+> **Status note (updated):** the merge `b750caa`
 > (`kmod-nat46-6.12.112.2026.12.13~b750caab-r8`, see `docs/BUILD.md` §3–§4 and
-> `docs/UPSTREAM-SYNC.md`) is built but **not yet validated on the router** as of
-> 2026-12-13. The procedure in this runbook is unchanged; promote `-r8` only via
-> the staged sequence in §3, after the checks in `docs/ROBUSTNESS-TODO.md`.
+> `docs/UPSTREAM-SYNC.md`) **was validated on hardware and installed persistently on
+> 2026-12-13** (volatile load, 20 min soak, verified after reboot) — earlier drafts of
+> this note calling it "not yet validated" are superseded. The pin/version facts in §1
+> below are a dated read-only snapshot (stock `04923c51`/`-r1`, r6 era) kept for the
+> rollback facts (stock hash, paths), which are unchanged. The robustness branch
+> (`fix/nat46-robustness`, uncommitted) is **not** validated on hardware: promote it
+> only via the staged sequence in §3 (now automated by the updated
+> `scripts/staged-test.sh`) after the checks in `docs/ROBUSTNESS-TODO.md`. No `-r9`
+> package of the branch fixes exists yet.
 
 ---
 
@@ -101,9 +106,20 @@ ssh router 'ifup wan6; for i in $(seq 1 30); do ifstatus wan6_4 2>/dev/null | gr
 ```
 
 Functional test: real IPv4 traffic for **at least 15–30 min** (speedtest / download / ping) while
-monitoring `logread -f` and `dmesg -T | tail`. `scripts/staged-test.sh` automates this sequence with
-automatic rollback on failure — note that its `insmod` lines predate OpenWrt 25.12.6's kmodloader
-behaviour (see step 0/3) and need the `LD_LIBRARY_PATH` form.
+monitoring `logread -f` and `dmesg -T | tail`. `scripts/staged-test.sh` automates this sequence
+and is kmodloader-aware (the form in steps 0/3 below): it takes the custom module from
+`SRC_MODULE` (default `/root/nat46-backup/nat46.patched.ko`), stages it to
+`/tmp/modules/<kver>/nat46-custom.ko` (`MOD_NAME`), loads with
+`LD_LIBRARY_PATH=/tmp insmod nat46-custom`, verifies sha256 (`EXPECTED_SHA256=`) and embedded
+vermagic **before touching anything**, touches only `wan6` (never `wan6_4`), and rolls back by
+module state. A normally-booted router has nat46 autoloaded (`33-nat46`); the script records
+that as `LOADED=stock` (expected starting point, not an error — `lsmod` cannot distinguish
+stock from a previously staged custom build) and unloads/swaps it in step 2 like the manual
+sequence; if `rmmod` fails there, nothing was swapped and rollback only does `ifup wan6`.
+From `custom` it unloads and reloads the on-disk module by name (`insmod nat46`); reboot only
+with `ALLOW_REBOOT=1` and only when stock could not be restored. `DRY_RUN=1` is **not** a plan
+printer: it runs only the pre-flight sha256/vermagic checks on `SRC_MODULE` and exits with
+"DRY RUN: checks passed, no changes made" (no sequence is printed or executed).
 
 ### 3.2 Why a crash in this phase does not need a reflash
 
@@ -123,7 +139,9 @@ Without a reboot (if the session must be kept):
 
 ```sh
 ssh router 'ifdown wan6; sleep 1; echo del map-wan6_4 > /proc/net/nat46/control 2>/dev/null; rmmod nat46; insmod nat46; ifup wan6'
-#    `insmod nat46` loads /lib/modules/6.12.112/nat46.ko by name (kmodloader);
+#    Only `wan6` is touched (never the dynamic `wan6_4`); `insmod nat46` loads
+#    /lib/modules/6.12.112/nat46.ko **by name** — a path argument
+#    (`insmod /lib/modules/.../nat46.ko`) does not work under 25.12.6 kmodloader;
 #    wan6 recreates wan6_4, no `ifup wan6_4`.
 ```
 
@@ -203,7 +221,11 @@ to a LAN port with a static address such as `192.168.1.2/24` (see §7).
 ### R1b — file-level without reboot (faster, more delicate)
 
 ```sh
-ssh router 'ifdown wan6_4 2>/dev/null; ifdown wan6 2>/dev/null; echo del map-wan6_4 > /proc/net/nat46/control 2>/dev/null; rmmod nat46; insmod /lib/modules/6.12.112/nat46.ko; ifup wan6; sleep 2; ifup wan6_4'
+ssh router 'ifdown wan6; sleep 1; echo del map-wan6_4 > /proc/net/nat46/control 2>/dev/null; rmmod nat46; insmod nat46; ifup wan6'
+#    kmodloader loads by NAME (see §3.3): `insmod nat46`, not a filesystem path;
+#    only `wan6` is bounced (it recreates the dynamic `wan6_4`) — never
+#    `ifdown/ifup wan6_4`. Prefer staged-test.sh's state-aware rollback (§3.3)
+#    or a reboot (R1) over hand-rolling this sequence.
 ```
 
 ### R2 — reinstall the stock package from a local file (~1 min + reboot)
@@ -302,7 +324,12 @@ image replaced by an incompatible file.
 1. **System backup**: `ssh router 'sysupgrade -b /root/nat46-backup/sysupgrade-before-nat46.tar.gz'`
    and copy the archive to the workstation (`scp router:/root/nat46-backup/... ./`).
 2. **Snapshot** and copy of `/etc/apk/world`: `ssh router 'cp /etc/apk/world /root/nat46-backup/apk.world.pre-nat46'`.
-   `scripts/check-snapshot.sh` verifies the module/fw4 state afterwards.
+   `scripts/check-snapshot.sh` is now **assertive** (exits non-zero on any failure; 2 on ssh
+   failure): module file sha256 (on-disk `/lib/modules/<kver>/nat46.ko`, *not* a tmpfs-staged
+   module — pass `EXPECTED_SHA256=<custom>`/`$1` after a persistent install), loaded +
+   vermagic, complete fw4 fragment, `rx-gro-list off` on `GRO_DEVS` (default `eth1`; `""`
+   skips), and the single-pass binding via the `# fastpath wan …`/`# fastpath none` line in
+   `/proc/net/nat46/control` (`SKIP_BINDING=1` on kernels without that line, e.g. stock/-r8).
 3. **Stock `.ko`**: `ssh router 'cp /lib/modules/6.12.112/nat46.ko /root/nat46-backup/nat46.ko.stock; sha256sum /root/nat46-backup/nat46.ko.stock'`
    → must be `bcf5e0…3dee6`; also copy it to the workstation.
 4. **Stock `.apk`**: download with internet from the official kmods feed and copy to both sides.
@@ -329,7 +356,7 @@ image replaced by an incompatible file.
 
 ## 8. Never do this
 
-* **Never** `insmod`/`rmmod` hot without first bringing down `wan6_4`/`wan6` and deleting the device.
+* **Never** `insmod`/`rmmod` hot without first bringing down `wan6` (which tears down the dynamic `wan6_4`) and deleting the MAP device.
 * **Never** use `rmmod -f`: if the module is in use, stop and inspect `/proc/net/nat46/control`.
 * **Never** overwrite `/lib/modules/6.12.112/nat46.ko` before the staged test succeeds: you lose the
   safe-boot guarantee provided by `/tmp`.

@@ -1,7 +1,7 @@
 # GSO passthrough notes (patch 004)
 
 Technical synthesis for `nat46: GSO passthrough for TCP superpackets`
-(`patches/004-gso-passthrough-final.patch`): what the patch does, why a
+(`patches/04923c5/004-gso-passthrough-final.patch`): what the patch does, why a
 second, external condition (`rx-gro-list off`) is required for it to trigger
 at all, what evidence settled the diagnosis, and what remains to verify.
 Measurements are summarised in [BENCHMARKS.md](BENCHMARKS.md); kernel
@@ -185,9 +185,16 @@ points.
 
 Persistence: `scripts/10-nat46-gro-fraglist` (install as
 `/etc/hotplug.d/iface/10-nat46-gro-fraglist`, executable) applies
-`rx-gro-list off` to the known RX/AP devices on interface up events. It is
-idempotent and a logged no-op when `ethtool` is absent; it never blocks
-interface setup.
+`rx-gro-list off` on interface up events — but since the robustness branch it
+no longer sweeps a hard-coded WAN+LAN+AP list by default (that also dropped
+fraglist GRO for unrelated traffic on shared LAN/AP devices). Devices are
+configured explicitly: `DEVS=...` in `/etc/nat46-gro-fraglist.conf` (or
+`NAT46_GRO_DEVS`); without configuration only the hotplug event's `DEVICE` is
+touched, and with neither it refuses (exit 2) touching nothing. An explicitly
+empty list means "configured, do nothing". It is idempotent and a logged
+no-op when `ethtool` is absent; a present device that cannot be set/verified
+makes it exit 1. For the documented GL-MT6000 deployment set e.g. `DEVS="eth1"`
+and add AP devices only deliberately, after measuring.
 
 ## Risks and caveats
 
@@ -223,8 +230,10 @@ interface setup.
    mixed TCP/UDP port-forwards under concurrent MAP bulk load;
    checksums with GSO/GRO/checksum offloads off (exercises the fallback;
    verify downloaded-file hashes); real fragments and ICMPv6 errors.
-2. Persistence: cold-boot validation of the hotplug script (values after
-   reboot and after interface bounce, no repeated WARNING/ERROR logs).
+2. Persistence: cold-boot validation of the hotplug script with the new
+   configurable device list (values after reboot and after interface bounce,
+   no repeated WARNING/ERROR logs) — still owed on hardware for the branch
+   version, as is the new no-configuration refusal path.
 3. Measurements: single-flow upload and the non-MAP forwarding impact of
    `rx-gro-list off` (see above).
 
