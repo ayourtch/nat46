@@ -23,7 +23,8 @@
 #   EXPECTED_VERMAGIC="<kver> SMP mod_unload aarch64" derived from uname -r if unset
 #   WAN_IF=wan6  MAP_IF=wan6_4  MAPDEV=map-wan6_4
 #   MOD_NAME=nat46-custom   (stem of the file under /tmp/modules/<kver>/)
-#   PING_TARGET=1.1.1.1  WAIT_TRIES=30  WAIT_SLEEP=4  ALLOW_REBOOT=0  DRY_RUN=0
+#   PING_TARGET=1.1.1.1  PING_GRACE=3  PING_TRIES=10  PING_SLEEP=2
+#   WAIT_TRIES=30  WAIT_SLEEP=4  ALLOW_REBOOT=0  DRY_RUN=0
 #   LOG=/root/nat46-backup/staged-test.log  OK_MARKER=/tmp/staged-ok
 set -u
 
@@ -36,6 +37,9 @@ MAP_IF=${MAP_IF:-wan6_4}
 MAPDEV=${MAPDEV:-map-wan6_4}
 MOD_NAME=${MOD_NAME:-nat46-custom}
 PING_TARGET=${PING_TARGET:-1.1.1.1}
+PING_GRACE=${PING_GRACE:-3}
+PING_TRIES=${PING_TRIES:-10}
+PING_SLEEP=${PING_SLEEP:-2}
 WAIT_TRIES=${WAIT_TRIES:-30}
 WAIT_SLEEP=${WAIT_SLEEP:-4}
 ALLOW_REBOOT=${ALLOW_REBOOT:-0}
@@ -70,6 +74,27 @@ run() { # run "$@" ; in dry-run just print
 LOADED=""
 DOWN_DONE=0    # we brought $WAN_IF down (and a restore is owed)
 SUCCESS=0
+
+# After wan6_4 reports up, firewall4 may still be reloading: the first
+# ping(s) can fail transiently ("Could not translate v4->v6" for a few
+# seconds, then OK -- seen live on flint). A single immediate ping is
+# therefore a false negative that rolls back a healthy module. Wait a
+# short grace period, then retry the ping for a bounded window; only if
+# every attempt fails is this a real failure (caller fails + rollback).
+wait_ping_ok() {
+	if [ "$DRY_RUN" = 1 ]; then echo "DRY: sleep $PING_GRACE; ping $PING_TARGET x$PING_TRIES every ${PING_SLEEP}s"; return 0; fi
+	sleep "$PING_GRACE"
+	i=0
+	while [ "$i" -lt "$PING_TRIES" ]; do
+		if ping -c2 -W3 "$PING_TARGET" >/dev/null 2>&1; then
+			echo "ping OK on attempt $((i + 1))/$PING_TRIES"
+			return 0
+		fi
+		i=$((i + 1))
+		[ "$i" -lt "$PING_TRIES" ] && sleep "$PING_SLEEP"
+	done
+	return 1
+}
 
 wait_map_up() {
 	i=0
@@ -229,8 +254,8 @@ ifup "$WAN_IF" || fail "ifup $WAN_IF failed"
 DOWN_DONE=0
 wait_map_up || fail "$MAP_IF not up within ~$((WAIT_TRIES * WAIT_SLEEP))s"
 
-if ! ping -c2 -W3 "$PING_TARGET" >/dev/null 2>&1; then
-	fail "IPv4 ping to $PING_TARGET failed"
+if ! wait_ping_ok; then
+	fail "IPv4 ping to $PING_TARGET failed after $PING_GRACE s grace + $PING_TRIES tries every ${PING_SLEEP}s"
 fi
 
 echo "STAGED OK: custom active, $MAP_IF up, IPv4 ping ok $(date)"
