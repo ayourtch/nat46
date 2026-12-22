@@ -70,6 +70,15 @@ typedef struct {
 int nat46_ipv6_input(struct sk_buff *old_skb);
 int nat46_ipv4_input(struct sk_buff *old_skb);
 
+/* Single-pass download fastpath (experimental prototype, see DESIGN.md):
+ * translate an IPv6 packet in place from a NF_INET_PRE_ROUTING hook and
+ * reinject it as IPv4 on @nat46dev via netif_receive_skb(). Returns 1 if
+ * the skb was consumed (the hook must then return NF_STOLEN), 0 if the
+ * packet was left untouched and the caller must NF_ACCEPT it so the stock
+ * path delivers it to nat46_ipv6_input() via the route to the nat46 dev.
+ * Caller must hold rcu_read_lock() (the instance is looked up under RCU). */
+int nat46_v6_fastpath(struct sk_buff *skb, struct net_device *nat46dev);
+
 int nat46_set_ipair_config(nat46_instance_t *nat46, int ipair, char *buf, int count);
 int nat46_set_config(nat46_instance_t *nat46, char *buf, int count);
 
@@ -77,11 +86,19 @@ int nat46_get_ipair_config(nat46_instance_t *nat46, int ipair, char *buf, int co
 int nat46_get_config(nat46_instance_t *nat46, char *buf, int count);
 
 char *get_next_arg(char **ptail);
-nat46_instance_t *get_nat46_instance(struct sk_buff *sk);
-nat46_instance_t *get_nat46_instance_dev(struct net_device *dev);
+/* Datapath: call with rcu_read_lock() held; no reference is taken.
+ * (Replaces upstream get_nat46_instance() from 1647445.) */
+nat46_instance_t *nat46_get_instance_rcu(struct net_device *dev);
+/* Control path: returns the instance with a reference held.
+ * (Replaces upstream get_nat46_instance_dev() from 14efd84.) */
+nat46_instance_t *nat46_get_instance_ref(struct net_device *dev);
 
 nat46_instance_t *alloc_nat46_instance(int npairs, nat46_instance_t *old, int from_ipair, int to_ipair, int remove_ipair);
 nat46_instance_t *nat46_swap_instance(nat46_instance_t **slot, nat46_instance_t *new_nat46);
 void release_nat46_instance(nat46_instance_t *nat46);
+
+/* Declared here, not in nat46-netdev.h: that header is included from
+ * nat46-glue.h before nat46_instance_t is defined in this one. */
+nat46_instance_t **netdev_nat46_instance_slot(struct net_device *dev);
 
 #endif

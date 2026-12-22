@@ -10,3 +10,25 @@ nat46/modules/Module.symvers
 nat46/modules/modules.order
 nat46/modules/*.o
 nat46/modules/*.ko
+
+# Build artifacts and SDK work directories — never commit binaries.
+*.apk
+*.ko
+*.o
+*.mod.c
+*.mod
+*.a
+*.so
+build_dir/
+staging_dir/
+bin/packages/
+dl/
+sdk/
+work-sdk/
+nat46-sdk-work/
+bench-results/
+artifacts/
+*.log
+
+__pycache__/
+*.pyc

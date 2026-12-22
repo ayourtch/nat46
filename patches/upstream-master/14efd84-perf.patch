@@ -1,0 +1,2302 @@
+diff --git a/nat46/modules/nat46-core.c b/nat46/modules/nat46-core.c
+index c3b7ddb..4e95954 100644
+--- a/nat46/modules/nat46-core.c
++++ b/nat46/modules/nat46-core.c
+@@ -17,6 +17,9 @@
+  */
+ 
+ #include <linux/version.h>
++#include <linux/if_packet.h>
++#include <linux/if_vlan.h>
++#include <net/dst.h>
+ #include <net/route.h>
+ #include <net/dsfield.h>
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(4,19,0)
+@@ -29,6 +32,9 @@
+ #endif
+ #include <net/netfilter/nf_conntrack_zones.h>
+ #include <net/netfilter/ipv6/nf_defrag_ipv6.h>
++#include <net/checksum.h>
++#include <net/gso.h>
++#include <net/ip6_checksum.h>
+ 
+ #include "nat46-glue.h"
+ #include "nat46-core.h"
+@@ -869,6 +875,58 @@ static __sum16 csum_ipv6_unmagic(nat46_instance_t *nat46, const struct in6_addr
+   return csum;
+ }
+ 
++/* Undo the IPv4 pseudoheader contribution (v4 -> v6), using the same
++ * csum16_upd() sign/byte-order convention as csum_ipv6_unmagic():
++ * 2+2 address words, 1 proto word, 2 upper-layer length words.
++ */
++static __sum16 csum_ipv4_unmagic(__be32 saddr, __be32 daddr, u32 len,
++                                 unsigned char proto, __sum16 csum) {
++  const u16 *pdata;
++  u16 len0, len1;
++
++  pdata = (const u16 *)&saddr;
++  csum = csum16_upd(csum, *pdata++, 0);
++  csum = csum16_upd(csum, *pdata++, 0);
++  pdata = (const u16 *)&daddr;
++  csum = csum16_upd(csum, *pdata++, 0);
++  csum = csum16_upd(csum, *pdata++, 0);
++
++  csum = csum16_upd(csum, htons(proto), 0);
++  len1 = htons( (len >> 16) & 0xffff );
++  len0 = htons(len & 0xffff);
++  csum = csum16_upd(csum, len1, 0);
++  csum = csum16_upd(csum, len0, 0);
++  return csum;
++}
++
++/* Add the IPv6 pseudoheader contribution (v4 -> v6), mirror image of
++ * csum_ipv6_unmagic(): 8+8 address words, 1 next-header word, 2 length
++ * words. RFC 8200 8.1: next header here is the L4 protocol (6/17/58),
++ * NOT 44 when an IPv6 Fragment header is present.
++ */
++static __sum16 csum_ipv6_remagic(const struct in6_addr *saddr,
++                                 const struct in6_addr *daddr, __u32 len,
++                                 unsigned short proto, __sum16 csum) {
++  const u16 *pdata;
++  int i;
++  u16 len0, len1;
++
++  pdata = (const u16 *)saddr;
++  for(i=0;i<8;i++) {
++    csum = csum16_upd(csum, 0, *pdata++);
++  }
++  pdata = (const u16 *)daddr;
++  for(i=0;i<8;i++) {
++    csum = csum16_upd(csum, 0, *pdata++);
++  }
++  csum = csum16_upd(csum, 0, htons(proto));
++  len1 = htons( (len >> 16) & 0xffff );
++  len0 = htons(len & 0xffff);
++  csum = csum16_upd(csum, 0, len1);
++  csum = csum16_upd(csum, 0, len0);
++  return csum;
++}
++
+ /* Update ICMPv6 type/code with incremental checksum adjustment */
+ static void update_icmp6_type_code(nat46_instance_t *nat46, struct icmp6hdr *icmp6h, u8 type, u8 code) {
+   u16 old_tc = *((u16 *)icmp6h);
+@@ -999,6 +1057,8 @@ static int xlate_payload6_to4(nat46_instance_t *nat46, void *pv6, void *ptrans_h
+   u16 ipflags;
+   int infrag_payload_len;
+ 
++  /* A truncated embedded packet would make the memmove() below wrap its
++   * length into a huge size_t (kernel heap overflow). */
+   if (v6_len < IPV6HDRSIZE) {
+     nat46debug(0, "xlate_payload6_to4: inner packet too short (%d)", v6_len);
+     return 0;
+@@ -1326,7 +1386,9 @@ static int ip6_input_not_interested(nat46_instance_t *nat46, struct ipv6hdr *ip6
+     nat46debug(3, "Not an IPv6 packet");
+     return 1;
+   }
+-  if(old_skb->len < sizeof(struct ipv6hdr) || old_skb->len < ntohs(ip6h->payload_len) + sizeof(struct ipv6hdr) || ip6h->version != 6) {
++  if(old_skb->len < sizeof(struct ipv6hdr) ||
++     old_skb->len < sizeof(struct ipv6hdr) + ntohs(ip6h->payload_len) ||
++     ip6h->version != 6) {
+     nat46debug(3, "Invalid IPv6 packet or truncated payload: %d", old_skb->len);
+     return 1;
+   }
+@@ -1621,46 +1683,250 @@ static int pairs_xlate_v6_to_v4_outer(nat46_instance_t *nat46, struct ipv6hdr *i
+   return ( (xlate_src >= 0) && (xlate_dst >= 0) );
+ }
+ 
++/*
++ * GSO passthrough (patch 004): only plain TCP GSO, optionally carrying
++ * the ECN bit that GRO sets for CWR, is translated once as a
++ * superpacket. Everything else is segmented explicitly (see
++ * nat46_gso_segment_fallback()) and fed through the existing
++ * per-segment translation, which is what validate_xmit_skb() did
++ * before this device declared any GSO feature.
++ *
++ * Checksum contract that makes the passthrough safe (verified on
++ * kernel 6.12 sources): a TCP GSO skb reaching xmit has
++ * ip_summed == CHECKSUM_PARTIAL (tcp_gro_complete() and the TCP TSO
++ * send path both set it, with th->check holding
++ * ~pseudoheader(aggregate L4 length) and csum_start at the transport
++ * header, csum_offset at th->check) or CHECKSUM_UNNECESSARY.
++ * CHECKSUM_NONE/COMPLETE never arrive here: netif_needs_gso() already
++ * forces segmentation for them in validate_xmit_skb(). In the
++ * PARTIAL case the transport header is not trusted as an input (it
++ * is not guaranteed to be set on forwarded/GRO/bridged paths): it
++ * is re-derived from the validated csum_start inside
++ * nat46_gso_tcp_eligible() before tcp_hdr() is used anywhere.
++ *
++ * For both eligible states we discard whatever th->check holds and,
++ * at the very end of the translation, install the seed for the NEW
++ * family at the aggregate length: ~csum_tcpudp_magic() for IPv4,
++ * ~csum_ipv6_magic() for IPv6 -- the same value
++ * tcp4/6_gro_complete() writes. The aggregate L4 length is identical
++ * in both families (only the 40<->20 byte outer header changes), so
++ * the pseudoheader length term cancels; gso_size is an L4 segment
++ * size and is likewise unchanged. The downstream segmenter
++ * (tcp_gso_segment()) or HW TSO derives every segment from that seed.
++ * No payload byte is ever read for the checksum.
++ *
++ * fam_bit is SKB_GSO_TCPV6 (v6->v4) or SKB_GSO_TCPV4 (v4->v6).
++ */
++static int nat46_gso_tcp_eligible(struct sk_buff *skb, u16 fam_bit)
++{
++  struct skb_shared_info *shinfo = skb_shinfo(skb);
++  u16 type = shinfo->gso_type;
++
++  if (!skb_is_gso(skb))
++    return 0;
++  if (shinfo->gso_size == GSO_BY_FRAGS)
++    return 0;
++  if ((type & fam_bit) == 0)
++    return 0;
++  /* No DODGY/PARTIAL/FRAGLIST/tunnel/SCTP/UDP bits: those are
++   * segmented by validate_xmit_skb() already (the matching feature
++   * bits are not declared), and if one still arrives here through a
++   * feature toggle it takes the explicit fallback below.
++   *
++   * FIXEDID is the one exception, and only for v4->v6: it is a GRO
++   * annotation tcp4_gro_complete() adds to DF IPv4 aggregates whose
++   * segments share one IP ID (inet_gro_flush() sets ip_fixedid when
++   * the second segment arrives with DF and an unchanged ID).
++   * IPv6 has no ID field, the v4->v6 conversion below drops the bit,
++   * and the downstream TCPv6 segmenter never looks at it, so a DF
++   * client TSO/GRO aggregate must be allowed through here (with
++   * NETIF_F_TSO_MANGLEID declared on the device, see
++   * nat46-netdev.c, or validate_xmit_skb() segments it before xmit
++   * and it never reaches this function). Symmetrically FIXEDID
++   * stays rejected for v6->v4: IPv6 GRO never sets it, and "keep
++   * this ID on every segment" has no meaning for an IPv6 input. */
++  if (type & ~(fam_bit | SKB_GSO_TCP_ECN |
++               (fam_bit == SKB_GSO_TCPV4 ? SKB_GSO_TCP_FIXEDID : 0)))
++    return 0;
++  if (shinfo->gso_size < sizeof(struct tcphdr))
++    return 0;
++  if (skb_has_frag_list(skb))
++    return 0;
++  if (skb->encapsulation || skb->remcsum_offload)
++    return 0;
++  if (skb->ip_summed == CHECKSUM_PARTIAL) {
++    int csum_off;
++
++    if (skb->csum_offset != offsetof(struct tcphdr, check))
++      return 0;
++    /* Do not require csum_start == transport_header. Neither
++     * ip_forward() nor ip6_forward() sets transport_header, and on
++     * bridged/DSA/GRO ingress paths it may legitimately be unset
++     * (~0U; skb_transport_header_was_set() is false) or reset to
++     * skb->data by __netif_receive_skb_core(), i.e. not the TCP
++     * header at all, while tcp_hdr() (used below in the v4->v6
++     * port lookup) and tcp_gso_segment() (which itself requires
++     * csum_start == transport_header) both dereference it.
++     * For CHECKSUM_PARTIAL, csum_start is instead the L4 offset
++     * the sender/GRO stamped (tcp_gro_complete() and the TCP TSO
++     * send path set it to the transport header, with csum_offset
++     * checked above). Validate that offset the way
++     * skb_partial_csum_set() validates untrusted partial checksums
++     * -- non-negative, at or after the network header, and with
++     * the whole TCP header inside the linear head -- and then
++     * repair transport_header from it, exactly as
++     * validate_xmit_skb() derives it from
++     * skb_checksum_start_offset() before calling
++     * skb_csum_hwoffload_help(). Anything failing validation
++     * keeps the conservative segmentation fallback. */
++    csum_off = skb_checksum_start_offset(skb);
++    if (csum_off < 0)
++      return 0;
++    if (csum_off < skb_network_offset(skb))
++      return 0;
++    if ((unsigned int)csum_off + sizeof(struct tcphdr) >
++        skb_headlen(skb))
++      return 0;
++    skb_set_transport_header(skb, csum_off);
++  } else if (skb->ip_summed == CHECKSUM_UNNECESSARY) {
++    if (skb->csum_level != 0)
++      return 0;
++  } else {
++    return 0;
++  }
++  return 1;
++}
++
++/*
++ * Segment a GSO skb that will not be translated as one superpacket and
++ * run every segment through the regular per-segment input function.
++ * Features argument 0 forces a full segmentation, so the recursive
++ * calls see plain skbs and cannot recurse again. Segments may still
++ * carry CHECKSUM_PARTIAL seeds (tcp_gso_segment() preserves them);
++ * the per-segment TCP/UDP branches rewrite those seeds for the new
++ * family instead of applying the complete-checksum helpers to them.
++ *
++ * Returns 1 when the original skb was consumed by the segmentation
++ * (the caller must not touch it again), 0 when segmentation failed
++ * and the original skb is untouched (the caller drops it through its
++ * normal out path). A segment input return of 0 means "caller still
++ * owns the segment, free it" (the nat46_netdev_xmit() convention);
++ * any nonzero return means the segment was consumed by
++ * netif_rx()/defrag and must not be freed here.
++ */
++static int nat46_gso_segment_fallback(struct sk_buff *skb,
++                                      int (*input)(struct sk_buff *))
++{
++  struct sk_buff *segs, *seg, *next;
++
++  segs = skb_gso_segment(skb, 0);
++  if (IS_ERR(segs))
++    return 0;
++  consume_skb(skb);
++  skb_list_walk_safe(segs, seg, next) {
++    if (0 == input(seg))
++      dev_kfree_skb_any(seg);
++  }
++  return 1;
++}
+ 
+ int nat46_ipv6_input(struct sk_buff *old_skb) {
+-  struct ipv6hdr *ip6h = ipv6_hdr(old_skb);
+-  nat46_instance_t *nat46 = get_nat46_instance(old_skb);
++  struct ipv6hdr *ip6h;
++  nat46_instance_t *nat46;
+   uint16_t proto;
+-  uint16_t frag_off;
+-  uint16_t frag_id;
++  uint16_t frag_off = 0;
++  uint16_t frag_id = 0;
+ 
+-  struct iphdr * iph;
++  struct iphdr *iph;
+   __u32 v4saddr, v4daddr;
+-  struct sk_buff * new_skb = 0;
++  struct sk_buff *skb = old_skb;
++  /* Ownership: when set, 'skb' is our private copy and we must release it
++   * on every exit. The original always stays owned by nat46_netdev_xmit(). */
++  int own_skb = 0;
++  struct net_device *indev = old_skb->dev;
+   int err = 0;
+   int truncSize = 0;
+   int tailTruncSize = 0;
+-  int v6packet_l3size = sizeof(*ip6h);
++  int v6packet_l3size = sizeof(struct ipv6hdr);
+   int l3_infrag_payload_len = 0;
+   int check_for_l4 = 0;
+-
+-  if (!nat46) {
+-    return err;
++  int is_gso_tcp = 0;
++  struct ipv6hdr v6hdr_saved;
++
++  /* RCU replaces the two mutex operations per packet. The instance stays
++   * alive until rcu_read_unlock() even if the control path swaps it. */
++  rcu_read_lock();
++  nat46 = nat46_get_instance_rcu(indev);
++  if (!nat46)
++    goto out;
++
++  /* A shared/cloned buffer cannot be rewritten in place: work on a copy.
++   * All later checks and edits use 'skb', never the original. */
++  if (unlikely(skb_shared(skb) || skb_cloned(skb))) {
++    skb = skb_copy(skb, GFP_ATOMIC);
++    if (!skb) {
++      nat46debug(0, "[nat46] Could not copy v6 skb");
++      goto out;
++    }
++    own_skb = 1;
+   }
++  /* With NETIF_F_SG the header is no longer guaranteed linear by
++   * validate_xmit_skb(); pull the fixed header before dereferencing
++   * it. At this point skb is private (shared/cloned were copied
++   * above), so pskb_may_pull() cannot hit a shared buffer. */
++  if (!pskb_may_pull(skb, sizeof(struct ipv6hdr)))
++    goto out;
++  ip6h = ipv6_hdr(skb);
+ 
+-  nat46debug(4, "nat46_ipv6_input packet");
+-
+-  if(ip6_input_not_interested(nat46, ip6h, old_skb)) {
++  if(ip6_input_not_interested(nat46, ip6h, skb)) {
+     nat46debug(1, "nat46_ipv6_input not interested");
+-    goto done;
++    goto out;
+   }
++  nat46debug(4, "nat46_ipv6_input packet");
+   nat46debug(5, "nat46_ipv6_input next hdr: %d, len: %d, is_fragment: %d",
+-                ip6h->nexthdr, old_skb->len, ip6h->nexthdr == NEXTHDR_FRAGMENT);
++                ip6h->nexthdr, skb->len, ip6h->nexthdr == NEXTHDR_FRAGMENT);
+   l3_infrag_payload_len = ntohs(ip6h->payload_len);
+   proto = ip6h->nexthdr;
++  if (skb_is_gso(skb)) {
++    u32 agg_len = (u32)ntohs(ip6h->payload_len);
++    /* Passthrough requires a plain TCP superpacket whose aggregate
++     * L4 length still fits the 16-bit IPv4 total length after the
++     * header shrinks by 20 bytes, with skb->len exactly covering
++     * header + aggregate (no padding), and the TCP header linear. */
++    if (nat46_gso_tcp_eligible(skb, SKB_GSO_TCPV6) &&
++        proto == NEXTHDR_TCP &&
++        agg_len >= sizeof(struct tcphdr) &&
++        agg_len <= 65535 - IPV4HDRSIZE &&
++        skb->len == sizeof(struct ipv6hdr) + agg_len &&
++        pskb_may_pull(skb, sizeof(struct ipv6hdr) + sizeof(struct tcphdr))) {
++      ip6h = ipv6_hdr(skb);
++      is_gso_tcp = 1;
++      nat46debug(2, "[nat46] GSO TCPv6 passthrough: agg %u segs %u size %u",
++                 agg_len, skb_shinfo(skb)->gso_segs, skb_shinfo(skb)->gso_size);
++    } else {
++      nat46debug(2, "[nat46] GSO fallback segmentation (v6->v4)");
++      if (nat46_gso_segment_fallback(skb, nat46_ipv6_input)) {
++        if (own_skb) {
++          own_skb = 0;
++          err = 0;
++        } else {
++          err = -EINPROGRESS;
++        }
++      }
++      goto out;
++    }
++  }
+   if (proto == NEXTHDR_FRAGMENT) {
+     struct frag_hdr *fh;
+ 
+-    if ((l3_infrag_payload_len < sizeof(struct frag_hdr)) || (old_skb->len < v6packet_l3size + sizeof(struct frag_hdr))) {
++    if (l3_infrag_payload_len < (int)sizeof(struct frag_hdr) ||
++        skb->len < v6packet_l3size + (int)sizeof(struct frag_hdr)) {
+       nat46debug(0, "[nat46] Len short for Fragment header");
+-      goto done;
++      goto out;
+     }
+-
++    if (!pskb_may_pull(skb, v6packet_l3size + (int)sizeof(struct frag_hdr)))
++      goto out;
++    ip6h = ipv6_hdr(skb);
+     fh = (struct frag_hdr*)(ip6h + 1);
+     v6packet_l3size += sizeof(struct frag_hdr);
+     l3_infrag_payload_len -= sizeof(struct frag_hdr);
+@@ -1691,12 +1957,18 @@ int nat46_ipv6_input(struct sk_buff *old_skb) {
+         nat46debug(2, "Not first fragment, frag_off: %04X, frag id: %04X orig frag_off: %04X", ntohs(frag_off), frag_id, ntohs(fh->frag_off));
+       }
+       if (NEXTHDR_ICMP == proto) {
+-        err = try_reassembly(old_skb);
++        err = try_reassembly(skb);
+         if (err) {
+-          goto done;
++          /* Defrag consumed or freed 'skb'; it must not be touched again.
++           * The original skb is still xmit-owned when we made a copy. */
++          if (own_skb) {
++            own_skb = 0;
++            err = 0;
++          }
++          goto out;
+         }
+-        ip6h = ipv6_hdr(old_skb);
+-        v6packet_l3size = sizeof(*ip6h);
++        ip6h = ipv6_hdr(skb);
++        v6packet_l3size = sizeof(struct ipv6hdr);
+         l3_infrag_payload_len = ntohs(ip6h->payload_len);
+         frag_off = 0; /* no DF bit */
+         check_for_l4 = 1;
+@@ -1709,7 +1981,7 @@ int nat46_ipv6_input(struct sk_buff *old_skb) {
+   }
+ 
+   if(!pairs_xlate_v6_to_v4_outer(nat46, ip6h, proto, &v4saddr, &v4daddr)) {
+-    goto done;
++    goto out;
+   }
+ 
+   if (check_for_l4) {
+@@ -1717,25 +1989,53 @@ int nat46_ipv6_input(struct sk_buff *old_skb) {
+       /* CHECKSUMS UPDATE */
+       case NEXTHDR_TCP: {
+         struct tcphdr *th;
+-        u16 sum1, sum2;
+-        if ((l3_infrag_payload_len < sizeof(*th)) || (old_skb->len < v6packet_l3size + sizeof(*th))) {
++        if (l3_infrag_payload_len < (int)sizeof(*th) ||
++            skb->len < v6packet_l3size + (int)sizeof(*th)) {
+           nat46debug(0, "[nat46] Len short for v6 TCP header");
+-          goto done;
++          goto out;
+         }
++        if (!pskb_may_pull(skb, v6packet_l3size + (int)sizeof(*th)))
++          goto out;
++        ip6h = ipv6_hdr(skb);
+         th = add_offset(ip6h, v6packet_l3size);
+-        sum1 = csum_ipv6_unmagic(nat46, &ip6h->saddr, &ip6h->daddr, l3_infrag_payload_len, NEXTHDR_TCP, th->check);
+-        sum2 = csum_tcpudp_remagic(v4saddr, v4daddr, l3_infrag_payload_len, NEXTHDR_TCP, sum1);
++        if (skb->ip_summed == CHECKSUM_PARTIAL && !is_gso_tcp) {
++        /* The field holds a partial seed (~pseudoheader), not a
++         * complete checksum: the incremental helpers below are
++         * defined for complete checksums and would corrupt a seed.
++         * Install the new family's seed for this segment length
++         * from scratch (same value tcp4_gro_complete() writes). */
++        th->check = ~csum_tcpudp_magic(v4saddr, v4daddr,
++                                       l3_infrag_payload_len,
++                                       IPPROTO_TCP, 0);
++        } else if (!is_gso_tcp) {
++        u16 sum1 = csum_ipv6_unmagic(nat46, &ip6h->saddr, &ip6h->daddr, l3_infrag_payload_len, NEXTHDR_TCP, th->check);
++        u16 sum2 = csum_tcpudp_remagic(v4saddr, v4daddr, l3_infrag_payload_len, NEXTHDR_TCP, sum1);
+         th->check = sum2;
++        }
++        /* GSO passthrough: th->check is rewritten as the new-family
++         * aggregate seed after the header translation below. */
+         break;
+         }
+       case NEXTHDR_UDP: {
+         struct udphdr *udp;
+         u16 sum1, sum2;
+-        if ((l3_infrag_payload_len < sizeof(*udp)) || (old_skb->len < v6packet_l3size + sizeof(*udp))) {
++        if (l3_infrag_payload_len < (int)sizeof(*udp) ||
++            skb->len < v6packet_l3size + (int)sizeof(*udp)) {
+           nat46debug(0, "[nat46] Len short for v6 UDP header");
+-          goto done;
++          goto out;
+         }
++        if (!pskb_may_pull(skb, v6packet_l3size + (int)sizeof(*udp)))
++          goto out;
++        ip6h = ipv6_hdr(skb);
+         udp = add_offset(ip6h, v6packet_l3size);
++        if (skb->ip_summed == CHECKSUM_PARTIAL) {
++          /* Partial seed, not a complete checksum (see TCP above):
++           * install the IPv4 seed for this length from scratch. */
++          udp->check = ~csum_tcpudp_magic(v4saddr, v4daddr,
++                                          l3_infrag_payload_len,
++                                          IPPROTO_UDP, 0);
++          break;
++        }
+         if ((udp->check == 0) && zero_csum_pass) {
+           /* zero checksum and the config to pass it is set - do nothing with it */
+           break;
+@@ -1748,31 +2048,37 @@ int nat46_ipv6_input(struct sk_buff *old_skb) {
+       case NEXTHDR_ICMP: {
+         struct icmp6hdr *icmp6h;
+         u16 sum1;
+-        if ((l3_infrag_payload_len < sizeof(*icmp6h)) || (old_skb->len < v6packet_l3size + sizeof(*icmp6h))) {
++        if (l3_infrag_payload_len < (int)sizeof(*icmp6h) ||
++            skb->len < v6packet_l3size + (int)sizeof(*icmp6h)) {
+           nat46debug(0, "[nat46] Len short for ICMPv6 header");
+-          goto done;
++          goto out;
+         }
++        if (!pskb_may_pull(skb, v6packet_l3size + (int)sizeof(*icmp6h)))
++          goto out;
++        ip6h = ipv6_hdr(skb);
+         icmp6h = add_offset(ip6h, v6packet_l3size);
+-        /*
+-         * ICMPv6 error messages (type 0-127) must contain at least the
+-         * original IPv6 header (40 bytes) after the 8-byte ICMPv6 header,
+-         * per RFC 4443 §3.1 ~ §3.4.  Without this check, a crafted
+-         * error with payload_len=8 (no inner packet) reaches
+-         * xlate_payload6_to4, where the memmove size is computed as
+-         * v6_len - IPV4HDRSIZE (= 0 - 20 = -20), which wraps to
+-         * a huge size_t, causing an unbounded kernel heap overflow.
+-         * Informational messages (type 128-255) have no inner packet
+-         * and must not be length-restricted here.
+-         */
+-        if (!(icmp6h->icmp6_type & 128) &&
+-            (l3_infrag_payload_len < sizeof(*icmp6h) + sizeof(struct ipv6hdr))) {
++        /* ICMPv6 errors (type < 128) carry the original IPv6 header.
++         * Without this check xlate_payload6_to4() computes a negative
++         * memmove length and wraps it into a huge size_t. */
++        if (!(icmp6h->icmp6_type & 0x80) &&
++            l3_infrag_payload_len < (int)(sizeof(*icmp6h) + sizeof(struct ipv6hdr))) {
+           nat46debug(0, "[nat46] ICMPv6 error too short for inner IPv6 header");
+-          goto done;
++          goto out;
++        }
++        if (!(icmp6h->icmp6_type & 0x80) &&
++            !pskb_may_pull(skb, v6packet_l3size + l3_infrag_payload_len)) {
++          /* The ICMP fixup memmoves over the whole inner packet: it
++           * must be linear (rare path, copying here is the same cost
++           * validate_xmit_skb() used to pay for every packet). */
++          nat46debug(0, "[nat46] ICMPv6 error inner packet not linearizable");
++          goto out;
+         }
++        ip6h = ipv6_hdr(skb);
++        icmp6h = add_offset(ip6h, v6packet_l3size);
+         sum1 = csum_ipv6_unmagic(nat46, &ip6h->saddr, &ip6h->daddr, l3_infrag_payload_len, NEXTHDR_ICMP, icmp6h->icmp6_cksum);
+         icmp6h->icmp6_cksum = sum1;
+         nat46debug_dump(nat46, 10, icmp6h, l3_infrag_payload_len);
+-        nat46_fixup_icmp6(nat46, ip6h, icmp6h, old_skb, &tailTruncSize);
++        nat46_fixup_icmp6(nat46, ip6h, icmp6h, skb, &tailTruncSize);
+         proto = IPPROTO_ICMP;
+         break;
+         }
+@@ -1785,103 +2091,461 @@ int nat46_ipv6_input(struct sk_buff *old_skb) {
+     }
+   }
+ 
+-  new_skb = skb_copy(old_skb, GFP_ATOMIC); // other possible option: GFP_ATOMIC
+-  if (!new_skb) {
+-    nat46debug(0, "[nat46] Could not copy v6 skb");
+-    goto done;
+-  }
+-
+-  /* Remove any debris in the socket control block */
+-  memset(IPCB(new_skb), 0, sizeof(struct inet_skb_parm));
+-  /* Remove netfilter references to IPv6 packet, new netfilter references will be created based on IPv4 packet */
++  /* Remove any debris in the socket control block and in netfilter. */
++  memset(IPCB(skb), 0, sizeof(struct inet_skb_parm));
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(5,4,0)
+-  nf_reset(new_skb);
++  nf_reset(skb);
+ #else
+-  nf_reset_ct(new_skb);
++  nf_reset_ct(skb);
+ #endif
+ 
+-  /* modify packet: actual IPv6->IPv4 transformation */
+-  truncSize = v6packet_l3size - sizeof(struct iphdr); /* chop first 20 bytes */
+-  skb_pull(new_skb, truncSize);
+-  skb_put(new_skb, -tailTruncSize);
++  /* After skb_pull() the new IPv4 header overlaps the old IPv6 header,
++   * so fill_v4hdr_from_v6hdr() must read this snapshot. */
++  v6hdr_saved = *ip6h;
++
++  /* modify packet: actual IPv6->IPv4 transformation, in place */
++  truncSize = v6packet_l3size - sizeof(struct iphdr); /* chop first 20/28 bytes */
++  skb_pull(skb, truncSize);
++  if (tailTruncSize > 0) {
++    if (tailTruncSize > skb->len) {
++      nat46debug(0, "[nat46] Invalid tail truncation");
++      goto out;
++    }
++    /* skb_put(skb, -tailTruncSize) passes a huge unsigned length to the
++     * kernel helper; skb_trim() is the correct way to shorten the tail. */
++    skb_trim(skb, skb->len - tailTruncSize);
++  }
+   l3_infrag_payload_len -= tailTruncSize;
+-  skb_reset_network_header(new_skb);
+-  skb_set_transport_header(new_skb,IPV4HDRSIZE); /* transport (TCP/UDP/ICMP/...) header starts after 20 bytes */
++  skb_reset_network_header(skb);
++  skb_set_transport_header(skb, IPV4HDRSIZE); /* transport header after 20 bytes */
+ 
+   /* build IPv4 header */
+-  iph = ip_hdr(new_skb);
+-  fill_v4hdr_from_v6hdr(iph, ip6h, v4saddr, v4daddr, frag_id, frag_off, proto, l3_infrag_payload_len);
+-  new_skb->protocol = htons(ETH_P_IP);
++  iph = ip_hdr(skb);
++  fill_v4hdr_from_v6hdr(iph, &v6hdr_saved, v4saddr, v4daddr, frag_id, frag_off, proto, l3_infrag_payload_len);
++  skb->protocol = htons(ETH_P_IP);
++
++  if (is_gso_tcp) {
++    struct tcphdr *th = tcp_hdr(skb);
++    /* One translation for the whole superpacket: convert the GSO
++     * family (ECN bit preserved, eligibility allowed nothing else),
++     * leave gso_size/gso_segs untouched (L4 sizes do not change),
++     * and install the IPv4 aggregate-length partial seed. */
++    skb_shinfo(skb)->gso_type =
++      (skb_shinfo(skb)->gso_type & SKB_GSO_TCP_ECN) | SKB_GSO_TCPV4;
++    th->check = ~csum_tcpudp_magic(v4saddr, v4daddr,
++                                   ntohs(iph->tot_len) - IPV4HDRSIZE,
++                                   IPPROTO_TCP, 0);
++    skb->ip_summed = CHECKSUM_PARTIAL;
++    skb->csum_start = skb_transport_header(skb) - skb->head;
++    skb->csum_offset = offsetof(struct tcphdr, check);
++  }
+ 
+   if (ntohs(iph->tot_len) >= 2000) {
+-    nat46debug(0, "Too big IP len: %d", ntohs(iph->tot_len));
+-  }
++    nat46debug(1, "Too big IP len: %d", ntohs(iph->tot_len));
++  }
++
++  nat46debug(5, "about to send v4 packet, flags: %02x",  IPCB(skb)->flags);
++  nat46_netdev_count_xmit(skb, indev);
++  netif_rx(skb);
++  /* netif_rx() owns the skb now. If it was our copy, xmit must still free
++   * the original; otherwise xmit must not touch the (consumed) original. */
++  err = own_skb ? 0 : -EINPROGRESS;
++  own_skb = 0;
++
++out:
++  if (own_skb)
++    dev_kfree_skb_any(skb);
++  if (own_skb)
++    err = 0; /* xmit still owns the original skb */
++  rcu_read_unlock();
++  return err;
++}
+ 
+-  nat46debug(5, "about to send v4 packet, flags: %02x",  IPCB(new_skb)->flags);
+-  nat46_netdev_count_xmit(new_skb, old_skb->dev);
+-  netif_rx(new_skb);
++/*
++ * Single-pass download fastpath (experimental prototype, see DESIGN.md).
++ *
++ * Called from the NF_INET_PRE_ROUTING IPv6 hook registered at priority
++ * NF_IP6_PRI_CONNTRACK-50 (-250) in nat46-module.c: after the IPv6
++ * defrag hook (NF_IP6_PRI_CONNTRACK_DEFRAG, -400, verified in upstream
++ * net/ipv6/netfilter/nf_defrag_ipv6_hooks.c) and after raw (-300),
++ * before conntrack (-200). Fragments therefore arrive reassembled,
++ * exactly as they do today at routing time.
++ *
++ * The packet is translated v6->v4 in place (same conversion as the
++ * P3 path in nat46_ipv6_input() above, but without its GSO/fragment/
++ * ICMP generality) and reinjected with netif_receive_skb() on the
++ * nat46 device, so it enters the one remaining IPv4 giro
++ * (PREROUTING conntrack/DNAT -> routing -> FORWARD -> LAN) with
++ * skb->dev == nat46dev and skb->protocol == ETH_P_IP, exactly as it
++ * does today after netif_rx() from nat46_netdev_xmit().
++ *
++ * No re-entry into this hook is possible from the reinjection: the
++ * hook is registered only for NFPROTO_IPV6, the reinjected skb is
++ * ETH_P_IP on nat46dev (whose ifindex differs from the bound WAN
++ * underlay checked by the caller), and this function additionally
++ * refuses skb->dev == nat46dev. The caller also rejects a binding
++ * whose underlay is the nat46 device itself.
++ *
++ * Strict scope: plain TCP/UDP and eligible plain-TCP GRO
++ * superpackets (nat46_gso_tcp_eligible(): classic GRO aggregate,
++ * no frag_list, no DODGY/PARTIAL/FRAGLIST bits), not fragmented,
++ * not shared/cloned, not encapsulated, unicast host traffic whose
++ * src AND dst translate under this instance's rules (the
++ * MAP-domain match). Anything else returns 0 with the skb
++ * semantically untouched (pskb_may_pull() linearisation aside) and
++ * the caller NF_ACCEPTs, so the stock path (route to the nat46
++ * netdev -> nat46_ipv6_input()) handles it byte-identically:
++ * ICMP errors with inner packets, residual fragments, extension
++ * headers/ESP, ineligible/fraglist GRO aggregates, native IPv6,
++ * traffic for the router, multicast, hairpin oddities.
++ *
++ * Checksum contract (mirrors the per-segment branches of
++ * nat46_ipv6_input() in this tree):
++ *  - CHECKSUM_PARTIAL: the field holds a seed (~pseudoheader), not
++ *    a complete checksum, so the incremental helpers must NOT be
++ *    applied to it. The seed is validated first (csum_offset at
++ *    the L4 check field, csum_start exactly at the plain L4
++ *    header, whole L4 header linear); any mismatch returns 0
++ *    before the commit point. A valid seed is replaced from
++ *    scratch with the IPv4 seed ~csum_tcpudp_magic() and
++ *    ip_summed/csum_start/csum_offset are re-stamped for the
++ *    IPv4 layout after the header pull.
++ *  - otherwise (NONE/COMPLETE/UNNECESSARY): the field holds a
++ *    complete checksum and is transformed incrementally exactly
++ *    as P1/P3 do. After translation ip_summed is forced to
++ *    CHECKSUM_NONE and skb->csum is cleared: an UNNECESSARY claim
++ *    from the WAN driver/GRO referred to validation of the *v6*
++ *    checksum and a COMPLETE skb->csum was computed over the v6
++ *    layout, so neither claim survives translation. Forwarded
++ *    packets pay nothing for this (the v4 forward path does not
++ *    validate L4 checksums); locally delivered packets are
++ *    revalidated by the v4 stack. This is stricter than the
++ *    stock path, which propagates ip_summed unchanged.
++ *  - GSO TCP superpacket: exactly the P4 contract. The aggregate
++ *    field is discarded and replaced with the IPv4 aggregate-length
++ *    seed after the header pull (gso_type TCPV6 -> TCPV4, ECN bit
++ *    preserved, gso_size/gso_segs untouched), ip_summed is
++ *    CHECKSUM_PARTIAL and csum_start/csum_offset are re-stamped for
++ *    the IPv4 layout. The downstream segmenter or HW TSO derives
++ *    every segment from that seed.
++ *
++ * Returns 1 when the skb was consumed by netif_receive_skb()
++ * (caller must return NF_STOLEN), 0 when not handled (caller
++ * must NF_ACCEPT).
++ */
++int nat46_v6_fastpath(struct sk_buff *skb, struct net_device *nat46dev)
++{
++  nat46_instance_t *nat46;
++  struct ipv6hdr *ip6h;
++  struct ipv6hdr v6hdr_saved;
++  struct iphdr *iph;
++  __u32 v4saddr, v4daddr;
++  u16 proto;
++  u16 l3_payload_len;
++  u16 l4_hdrlen;
++  int partial;
++  int csum_off;
++  int is_gso;
++  int ret = 0;
+ 
+-  /* TBD: should copy be released here? */
++  if (!nat46dev)
++    return 0;
+ 
+-done:
+-  release_nat46_instance(nat46);
+-  return err;
+-}
++  rcu_read_lock();
++  nat46 = nat46_get_instance_rcu(nat46dev);
++  if (!nat46)
++    goto out;
++
++  /* Anti-loop belt (see header comment) plus the strict scope:
++   * cloned/shared skbs are rewritten only on a copy by the stock
++   * path; packet-list, fraglist GRO, non-host traffic, skbs still
++   * carrying an 802.1Q tag (already consumed by vlan_do_receive
++   * before PRE_ROUTING), encapsulated/remote-csum/nested-checksum
++   * skbs and skbs that already carry a dst all take the stock path.
++   * GSO TCP aggregates are handled below when
++   * nat46_gso_tcp_eligible() accepts them; everything else GSO
++   * keeps the stock xmit path. */
++  if (unlikely(skb_shared(skb) || skb_cloned(skb) || skb->next ||
++               skb_has_frag_list(skb) ||
++               skb->pkt_type != PACKET_HOST ||
++               skb_vlan_tag_present(skb) ||
++               skb->protocol != htons(ETH_P_IPV6) ||
++               skb->dev == nat46dev ||
++               skb->encapsulation || skb->remcsum_offload ||
++               skb->csum_not_inet || skb->csum_level ||
++               skb_dst(skb) ||
++               skb->len < (int)sizeof(struct ipv6hdr)))
++    goto out;
++
++  if (!pskb_may_pull(skb, sizeof(struct ipv6hdr)))
++    goto out;
++  /* Defensive: at PRE_ROUTING the network header is the IPv6 header;
++   * reset it ourselves so ipv6_hdr() does not depend on the caller path. */
++  skb_reset_network_header(skb);
++  ip6h = ipv6_hdr(skb);
++
++  if (ip6_input_not_interested(nat46, ip6h, skb))
++    goto out;
+ 
++  proto = ip6h->nexthdr;
++  /* Only plain TCP/UDP and TCP GSO aggregates: fragments (44,
++   * residual), ICMPv6 errors and echo, extension headers,
++   * ESP/AH/GRE... stay on the stock path. */
++  is_gso = skb_is_gso(skb);
++  if (proto != NEXTHDR_TCP && proto != NEXTHDR_UDP)
++    goto out;
++  if (is_gso && proto != NEXTHDR_TCP)
++    goto out;
++  l4_hdrlen = (proto == NEXTHDR_TCP) ? sizeof(struct tcphdr)
++                                      : sizeof(struct udphdr);
++
++  if ((ipv6_addr_type(&ip6h->saddr) & (IPV6_ADDR_LINKLOCAL | IPV6_ADDR_MULTICAST)) ||
++      (ipv6_addr_type(&ip6h->daddr) & (IPV6_ADDR_LINKLOCAL | IPV6_ADDR_MULTICAST)))
++    goto out;
++
++  l3_payload_len = ntohs(ip6h->payload_len);
++  /* IPv4 tot_len is 16 bit: refuse anything that would wrap; the
++   * L4 header must fit inside the declared payload (the stock
++   * per-protocol branches check the same bounds). */
++  if (l3_payload_len > 65515 || l3_payload_len < l4_hdrlen)
++    goto out;
++  /* The stock GSO path requires the aggregate to be exactly
++   * header + payload: any padding would be lost by the header
++   * shrink and the segmenter's arithmetic would change. */
++  if (is_gso && skb->len != sizeof(struct ipv6hdr) + l3_payload_len)
++    goto out;
++
++  if (!pskb_may_pull(skb, sizeof(struct ipv6hdr) + l4_hdrlen))
++    goto out;
++  ip6h = ipv6_hdr(skb); /* pskb_may_pull() may have reallocated the head */
++
++  /* CHECKSUM_PARTIAL seed validation (see header comment). Done
++   * before the commit point: any mismatch falls back untouched.
++   * A GSO aggregate reuses the P4 eligibility check instead: it
++   * also validates the seed (or UNNECESSARY at csum_level 0),
++   * rejects frag_list/DODGY/PARTIAL/FRAGLIST/tunnel bits and
++   * repairs the transport header from csum_start. */
++  if (is_gso) {
++    if (!nat46_gso_tcp_eligible(skb, SKB_GSO_TCPV6))
++      goto out;
++    ip6h = ipv6_hdr(skb);
++    partial = (skb->ip_summed == CHECKSUM_PARTIAL);
++    if (nat46->debug >= 2 && net_ratelimit())
++      nat46debug(2, "[nat46] fastpath GSO TCPv6: agg %u segs %u size %u",
++                 l3_payload_len, skb_shinfo(skb)->gso_segs,
++                 skb_shinfo(skb)->gso_size);
++  } else {
++    partial = (skb->ip_summed == CHECKSUM_PARTIAL);
++    if (partial) {
++      if (skb->csum_offset != ((proto == NEXTHDR_TCP)
++                                   ? (u16)offsetof(struct tcphdr, check)
++                                   : (u16)offsetof(struct udphdr, check)))
++        goto out;
++      csum_off = skb_checksum_start_offset(skb);
++      if (csum_off != skb_network_offset(skb) + (int)sizeof(struct ipv6hdr))
++        goto out;
++      if (csum_off + l4_hdrlen > (int)skb_headlen(skb))
++        goto out;
++    }
++  }
+ 
++  /* The MAP-domain match: dst via the local rule, src via the remote
++   * rule. Read-only on the skb; no match -> stock path (native IPv6,
++   * router-local traffic, wrong pair group). */
++  if (!pairs_xlate_v6_to_v4_outer(nat46, ip6h, proto, &v4saddr, &v4daddr))
++    goto out;
++
++  /* ---- commit point: non-cloned verified, head pulled, nothing below
++   * can fail. Same L4 checksum update as the P3 stock path, with
++   * the CHECKSUM_PARTIAL seed case handled as in nat46_ipv6_input().
++   * GSO keeps the P4 contract: its field is replaced after the
++   * header pull with the IPv4 aggregate-length seed. ---- */
++  if (!is_gso) {
++    if (proto == NEXTHDR_TCP) {
++      struct tcphdr *th = add_offset(ip6h, sizeof(struct ipv6hdr));
++      if (partial) {
++        th->check = ~csum_tcpudp_magic(v4saddr, v4daddr,
++                                       l3_payload_len, IPPROTO_TCP, 0);
++      } else {
++        u16 sum1 = csum_ipv6_unmagic(nat46, &ip6h->saddr, &ip6h->daddr,
++                                     l3_payload_len, NEXTHDR_TCP, th->check);
++        th->check = csum_tcpudp_remagic(v4saddr, v4daddr, l3_payload_len,
++                                        NEXTHDR_TCP, sum1);
++      }
++    } else {
++      struct udphdr *udp = add_offset(ip6h, sizeof(struct ipv6hdr));
++      if (partial) {
++        udp->check = ~csum_tcpudp_magic(v4saddr, v4daddr,
++                                        l3_payload_len, IPPROTO_UDP, 0);
++      } else if (!((udp->check == 0) && zero_csum_pass)) {
++        u16 sum1 = csum_ipv6_unmagic(nat46, &ip6h->saddr, &ip6h->daddr,
++                                     l3_payload_len, NEXTHDR_UDP, udp->check);
++        udp->check = csum_tcpudp_remagic(v4saddr, v4daddr, l3_payload_len,
++                                         NEXTHDR_UDP, sum1);
++      }
++    }
++  }
++
++  memset(IPCB(skb), 0, sizeof(struct inet_skb_parm));
++  nf_reset_ct(skb);
++  skb_dst_drop(skb);
++  v6hdr_saved = *ip6h;
++
++  /* Non-fragmented, non-ICMP: header shrinks 40 -> 20, no tail trim. */
++  skb_pull(skb, IPV6V4HDRDELTA);
++  skb_reset_network_header(skb);
++  skb_set_transport_header(skb, IPV4HDRSIZE);
++
++  iph = ip_hdr(skb);
++  fill_v4hdr_from_v6hdr(iph, &v6hdr_saved, v4saddr, v4daddr,
++                        get_next_ip_id(), htons(IP_DF), proto,
++                        l3_payload_len);
++  skb->protocol = htons(ETH_P_IP);
++  /* fw4 zone matching (iifname "map-wan6_4") must see the nat46 device,
++   * exactly as after netif_rx() in the stock path. */
++  skb->dev = nat46dev;
++
++  /* Re-stamp the checksum state for the IPv4 layout (see header). */
++  if (is_gso) {
++    struct tcphdr *th = tcp_hdr(skb);
++    /* One translation for the whole superpacket, exactly as the P4
++     * branch of nat46_ipv6_input(): convert the GSO family (ECN
++     * preserved, eligibility allowed nothing else), leave
++     * gso_size/gso_segs untouched (L4 sizes do not change) and
++     * install the IPv4 aggregate-length partial seed. */
++    skb_shinfo(skb)->gso_type =
++      (skb_shinfo(skb)->gso_type & SKB_GSO_TCP_ECN) | SKB_GSO_TCPV4;
++    th->check = ~csum_tcpudp_magic(v4saddr, v4daddr,
++                                   ntohs(iph->tot_len) - IPV4HDRSIZE,
++                                   IPPROTO_TCP, 0);
++    skb->ip_summed = CHECKSUM_PARTIAL;
++    skb->csum_start = skb_transport_header(skb) - skb->head;
++    skb->csum_offset = offsetof(struct tcphdr, check);
++  } else if (partial) {
++    skb->ip_summed = CHECKSUM_PARTIAL;
++    skb->csum_start = skb_transport_header(skb) - skb->head;
++    skb->csum_offset = (proto == NEXTHDR_TCP)
++                           ? offsetof(struct tcphdr, check)
++                           : offsetof(struct udphdr, check);
++  } else {
++    skb->ip_summed = CHECKSUM_NONE;
++    skb->csum = 0;
++  }
++
++  nat46_netdev_count_xmit(skb, nat46dev);
++  /* Reinjection. ip_rcv()/ip6_rcv() are not exported in 6.12
++   * (verified in Module.symvers); netif_receive_skb() is
++   * EXPORT_SYMBOL. It is documented for softirq context with
++   * interrupts enabled, which is where PRE_ROUTING hooks run on
++   * the RX path. Normally it processes the packet synchronously
++   * on this CPU (no RPS queue configured -> rps branch in
++   * netif_receive_skb_internal() is not taken); if RPS is ever
++   * enabled it instead enqueues to the backlog -- ownership is
++   * transferred either way, so NF_STOLEN stays correct. The RCU
++   * sections are nested (this function's lock inside the
++   * caller's, nf_hook's and __netif_receive_skb_core's): legal
++   * for rcu_read_lock(), and the outermost section is what a
++   * concurrent nat46_netdev_destroy() synchronize_rcu()s
++   * against before freeing nat46dev. */
++  netif_receive_skb(skb);
++  ret = 1;
+ 
+-static void ip6_update_csum(struct sk_buff * skb, struct ipv6hdr * ip6hdr, int do_atomic_frag)
++out:
++  rcu_read_unlock();
++  return ret;
++}
++
++static void ip6_update_csum(struct sk_buff * skb, struct ipv6hdr * ip6hdr, int do_atomic_frag,
++                            __be32 v4saddr, __be32 v4daddr)
+ {
+-  u32 sum1=0;
+-  u16 sum2=0;
+-  __sum16 oldsum = 0;
++  u32 ul_len = ntohs(ip6hdr->payload_len) - (do_atomic_frag ? 8 : 0);
++  /* At this point ip6hdr->nexthdr is still the L4 protocol; the caller
++   * writes NEXTHDR_FRAGMENT only after we return. That is also the value
++   * required in the IPv6 pseudoheader (RFC 8200 8.1), even with a
++   * fragment header present. */
+ 
+   switch (ip6hdr->nexthdr) {
+     case IPPROTO_TCP: {
+       struct tcphdr *th = tcp_hdr(skb);
+-      unsigned tcplen = 0;
+-
+-      oldsum = th->check;
+-      tcplen = ntohs(ip6hdr->payload_len) - (do_atomic_frag?8:0); /* TCP header + payload */
+-      th->check = 0;
+-      sum1 = csum_partial((char*)th, tcplen, 0); /* calculate checksum for TCP hdr+payload */
+-      sum2 = csum_ipv6_magic(&ip6hdr->saddr, &ip6hdr->daddr, tcplen, ip6hdr->nexthdr, sum1); /* add pseudoheader */
+-      th->check = sum2;
++      __sum16 newsum;
++
++      if (skb->ip_summed == CHECKSUM_PARTIAL) {
++        /* Partial seed, not a complete checksum: the incremental
++         * helpers would corrupt it. Install the IPv6 seed for this
++         * length from scratch (cf. __tcp_v6_send_check()). */
++        th->check = ~csum_ipv6_magic(&ip6hdr->saddr, &ip6hdr->daddr,
++                                     ul_len, IPPROTO_TCP, 0);
++        break;
++      }
++      /* IPv4 TCP has a pseudoheader: remove it, then add the IPv6 one */
++      newsum = csum_ipv4_unmagic(v4saddr, v4daddr, ul_len, ip6hdr->nexthdr, th->check);
++      newsum = csum_ipv6_remagic(&ip6hdr->saddr, &ip6hdr->daddr, ul_len, ip6hdr->nexthdr, newsum);
++      if (newsum == 0) newsum = 0xffff; /* one's-complement negative zero */
++      th->check = newsum;
+       break;
+       }
+     case IPPROTO_UDP: {
+       struct udphdr *udp = udp_hdr(skb);
+-      unsigned udplen = ntohs(ip6hdr->payload_len) - (do_atomic_frag?8:0); /* UDP hdr + payload */
++      __sum16 newsum;
+ 
+-      if ((udp->check == 0) && zero_csum_pass) {
+-        /* zero checksum and the config to pass it is set - do nothing with it */
++      if (skb->ip_summed == CHECKSUM_PARTIAL) {
++        /* Partial seed, not a complete checksum (see TCP above). */
++        udp->check = ~csum_ipv6_magic(&ip6hdr->saddr, &ip6hdr->daddr,
++                                      ul_len, IPPROTO_UDP, 0);
+         break;
+       }
+ 
+-      oldsum = udp->check;
+-      udp->check = 0;
+-
+-      sum1 = csum_partial((char*)udp, udplen, 0); /* calculate checksum for UDP hdr+payload */
+-      sum2 = csum_ipv6_magic(&ip6hdr->saddr, &ip6hdr->daddr, udplen, ip6hdr->nexthdr, sum1); /* add pseudoheader */
+-
+-      udp->check = sum2;
++      /* In IPv4 both 0x0000 and 0xffff mean "no checksum": neither
++       * carries a pseudoheader sum that could be adjusted incrementally.
++       * A CHECKSUM_PARTIAL seed may legitimately be 0x0000/0xffff
++       * (~pseudoheader folding to 0/0xffff): those take the
++       * incremental path below like any other seed. */
++      if ((udp->check == 0 || udp->check == 0xffff) &&
++          skb->ip_summed != CHECKSUM_PARTIAL) {
++        if (zero_csum_pass && udp->check == 0) {
++          /* same as before: let the zero checksum through unchanged */
++          break;
++        }
++        /* Guard the full recomputation: ul_len comes from the untrusted
++         * IPv4 total length and must not drive the checksum past the
++         * skb. skb_checksum() walks the frags, so a non-linear payload
++         * (now possible with NETIF_F_SG) is handled correctly instead
++         * of reading past the linear head. */
++        if (ul_len < sizeof(*udp) ||
++            ((u8 *)udp - skb->data) + ul_len > skb->len) {
++          udp->check = 0xffff;
++          break;
++        }
++        udp->check = 0;
++        newsum = csum_ipv6_magic(&ip6hdr->saddr, &ip6hdr->daddr, ul_len,
++                                 ip6hdr->nexthdr,
++                                 skb_checksum(skb, (u8 *)udp - skb->data,
++                                              ul_len, 0));
++        if (newsum == 0) newsum = 0xffff; /* RFC 8200 8.1 */
++        udp->check = newsum;
++        break;
++      }
+ 
++      newsum = csum_ipv4_unmagic(v4saddr, v4daddr, ul_len, ip6hdr->nexthdr, udp->check);
++      newsum = csum_ipv6_remagic(&ip6hdr->saddr, &ip6hdr->daddr, ul_len, ip6hdr->nexthdr, newsum);
++      if (newsum == 0) newsum = 0xffff; /* zero UDP checksum is illegal in IPv6 */
++      udp->check = newsum;
+       break;
+       }
+     case NEXTHDR_ICMP: {
+       struct icmp6hdr *icmp6h = icmp6_hdr(skb);
+-      unsigned icmp6len = 0;
++      __sum16 newsum;
++
+       if (do_atomic_frag) {
++        /* unchanged behaviour: no ICMP checksum work for atomic frags */
+         break;
+       }
+-      icmp6len = ntohs(ip6hdr->payload_len) - (do_atomic_frag?8:0); /* ICMP header + payload */
+-      icmp6h->icmp6_cksum = 0;
+-      sum1 = csum_partial((char*)icmp6h, icmp6len, 0); /* calculate checksum for TCP hdr+payload */
+-      sum2 = csum_ipv6_magic(&ip6hdr->saddr, &ip6hdr->daddr, icmp6len, ip6hdr->nexthdr, sum1); /* add pseudoheader */
+-      icmp6h->icmp6_cksum = sum2;
++      /* IPv4 ICMP has NO pseudoheader - only add the IPv6 one. */
++      newsum = csum_ipv6_remagic(&ip6hdr->saddr, &ip6hdr->daddr, ul_len, ip6hdr->nexthdr, icmp6h->icmp6_cksum);
++      icmp6h->icmp6_cksum = newsum;
+       break;
+       }
+-    }
++  }
+ }
+ 
+ static int ip4_input_not_interested(nat46_instance_t *nat46, struct iphdr *iph, struct sk_buff *old_skb) {
+@@ -1896,7 +2560,6 @@ static int ip4_input_not_interested(nat46_instance_t *nat46, struct iphdr *iph,
+     nat46debug(3, "Invalid IPv4 packet or truncated header: %d", old_skb->len);
+     return 1;
+   }
+-
+   header_len = iph->ihl << 2;
+   packet_len = ntohs(iph->tot_len);
+   if (iph->version != 4 || header_len < sizeof(struct iphdr) ||
+@@ -1949,8 +2612,13 @@ static int pairs_xlate_v4_to_v6_outer(nat46_instance_t *nat46, struct iphdr *hdr
+ 
+ 
+ int nat46_ipv4_input(struct sk_buff *old_skb) {
+-  nat46_instance_t *nat46 = get_nat46_instance(old_skb);
++  nat46_instance_t *nat46;
++  struct sk_buff *skb = old_skb;
+   struct sk_buff *new_skb;
++  /* Ownership: when set, 'skb' is our private copy and we must release it
++   * on every exit. The original always stays owned by nat46_netdev_xmit(). */
++  int own_skb = 0;
++  struct net_device *indev = old_skb->dev;
+   uint16_t sport = 0, dport = 0;
+ 
+   int err = 0;
+@@ -1958,6 +2626,7 @@ int nat46_ipv4_input(struct sk_buff *old_skb) {
+   int flowlabel = 0;
+   int check_for_l4 = 0;
+   int having_l4 = 0;
++  int is_gso_tcp = 0;
+   int add_frag_header = 0;
+   int v4packet_l3size = 0;
+   int v6packet_l3size = 0;
+@@ -1965,23 +2634,72 @@ int nat46_ipv4_input(struct sk_buff *old_skb) {
+   int l4_payload_len = 0;
+ 
+   struct ipv6hdr * hdr6;
+-  struct iphdr * hdr4 = ip_hdr(old_skb);
++  struct iphdr * hdr4;
++  struct iphdr v4hdr_saved;
+ 
+   char v6saddr[16], v6daddr[16];
+ 
++  rcu_read_lock();
++  nat46 = nat46_get_instance_rcu(indev);
++  if (!nat46)
++    goto out;
++
++  /* Shared/cloned buffers must not be rewritten in place. Work on a
++   * private copy; the original stays owned by the caller. */
++  if (unlikely(skb_shared(skb) || skb_cloned(skb))) {
++    skb = skb_copy(skb, GFP_ATOMIC);
++    if (!skb) {
++      nat46debug(0, "[nat46] Could not copy v4 skb");
++      goto out;
++    }
++    own_skb = 1;
++  }
++  /* NETIF_F_SG: the IPv4 header is no longer guaranteed linear by
++   * validate_xmit_skb(). skb is private here (shared/cloned were
++   * copied above), so pskb_may_pull() is safe. */
++  if (!pskb_may_pull(skb, sizeof(struct iphdr)))
++    goto out;
++  hdr4 = ip_hdr(skb);
++
+   memset(v6saddr, 1, 16);
+   memset(v6daddr, 2, 16);
+ 
+-  if (!nat46) {
+-    return err;
+-  }
+-  if (ip4_input_not_interested(nat46, hdr4, old_skb)) {
+-    goto done;
++  if (ip4_input_not_interested(nat46, hdr4, skb)) {
++    goto out;
+   }
+   nat46debug(1, "nat46_ipv4_input packet");
+-  nat46debug(5, "nat46_ipv4_input protocol: %d, len: %d, flags: %02x", hdr4->protocol, old_skb->len, IPCB(old_skb)->flags);
++  nat46debug(5, "nat46_ipv4_input protocol: %d, len: %d, flags: %02x", hdr4->protocol, skb->len, IPCB(skb)->flags);
+   v4packet_l3size = hdr4->ihl << 2;
+   l4_payload_len = ntohs(hdr4->tot_len) - v4packet_l3size;
++  if (skb_is_gso(skb)) {
++    /* Passthrough requires plain unfragmented TCP (no added frag
++     * header on the v6 side), the aggregate length covering the
++     * whole skb, and a linear TCP header to read the ports from.
++     * The aggregate always fits the v6 payload length here
++     * (tot_len <= 65535, ihl >= 20), unlike the v6->v4 direction. */
++    if (nat46_gso_tcp_eligible(skb, SKB_GSO_TCPV4) &&
++        hdr4->protocol == IPPROTO_TCP &&
++        0 == (ntohs(hdr4->frag_off) & 0x3FFF) &&
++        l4_payload_len >= (int)sizeof(struct tcphdr) &&
++        skb->len == ntohs(hdr4->tot_len) &&
++        pskb_may_pull(skb, v4packet_l3size + (int)sizeof(struct tcphdr))) {
++      hdr4 = ip_hdr(skb);
++      is_gso_tcp = 1;
++      nat46debug(2, "[nat46] GSO TCPv4 passthrough: agg %d segs %u size %u",
++                 l4_payload_len, skb_shinfo(skb)->gso_segs, skb_shinfo(skb)->gso_size);
++    } else {
++      nat46debug(2, "[nat46] GSO fallback segmentation (v4->v6)");
++      if (nat46_gso_segment_fallback(skb, nat46_ipv4_input)) {
++        if (own_skb) {
++          own_skb = 0;
++          err = 0;
++        } else {
++          err = -EINPROGRESS;
++        }
++      }
++      goto out;
++    }
++  }
+   if(0 == (ntohs(hdr4->frag_off) & 0x3FFF) ) {
+     check_for_l4 = 1;
+   } else if (IPPROTO_ICMP == hdr4->protocol) {
+@@ -1989,11 +2707,15 @@ int nat46_ipv4_input(struct sk_buff *old_skb) {
+      * receive fragmented ICMP:
+      * Need to reassemble it before processing.
+      */
+-    err = try_reassembly(old_skb);
++    err = try_reassembly(skb);
+     if (err) {
+-      goto done;
++      if (own_skb) {
++        own_skb = 0;
++        err = 0;
++      }
++      goto out;
+     }
+-    hdr4 = ip_hdr(old_skb);
++    hdr4 = ip_hdr(skb);
+     v4packet_l3size = hdr4->ihl << 2;
+     l4_payload_len = ntohs(hdr4->tot_len) - v4packet_l3size;
+     check_for_l4 = 1;
+@@ -2008,11 +2730,15 @@ int nat46_ipv4_input(struct sk_buff *old_skb) {
+     switch(hdr4->protocol) {
+       case IPPROTO_TCP: {
+ 	struct tcphdr *th;
+-	if ((l4_payload_len < sizeof(*th)) || (old_skb->len < v4packet_l3size + sizeof(*th))) {
++	if (l4_payload_len < (int)sizeof(*th) ||
++	    skb->len < v4packet_l3size + (int)sizeof(*th)) {
+ 	  nat46debug(0, "[nat46] Len short for v4 TCP header");
+-	  goto done;
++	  goto out;
+ 	}
+-	th = tcp_hdr(old_skb);
++	if (!pskb_may_pull(skb, v4packet_l3size + (int)sizeof(*th)))
++	  goto out;
++	hdr4 = ip_hdr(skb);
++	th = tcp_hdr(skb);
+ 	sport = th->source;
+ 	dport = th->dest;
+ 	having_l4 = 1;
+@@ -2020,31 +2746,65 @@ int nat46_ipv4_input(struct sk_buff *old_skb) {
+ 	}
+       case IPPROTO_UDP: {
+ 	struct udphdr *udp;
+-	if ((l4_payload_len < sizeof(*udp)) || (old_skb->len < v4packet_l3size + sizeof(*udp))) {
++	if (l4_payload_len < (int)sizeof(*udp) ||
++	    skb->len < v4packet_l3size + (int)sizeof(*udp)) {
+ 	  nat46debug(0, "[nat46] Len short for v4 UDP header");
+-	  goto done;
++	  goto out;
+ 	}
+-	udp = udp_hdr(old_skb);
++	if (!pskb_may_pull(skb, v4packet_l3size + (int)sizeof(*udp)))
++	  goto out;
++	hdr4 = ip_hdr(skb);
++	udp = udp_hdr(skb);
+ 	sport = udp->source;
+ 	dport = udp->dest;
+ 	having_l4 = 1;
+ 	break;
+ 	}
+-      case IPPROTO_ICMP:
+-	if ((l4_payload_len < sizeof(struct icmphdr)) || (old_skb->len < v4packet_l3size + sizeof(struct icmphdr))) {
++      case IPPROTO_ICMP: {
++	struct icmphdr *icmph;
++	u16 old_icmp_words[4];
++	int i;
++
++	if (l4_payload_len < (int)sizeof(*icmph) ||
++	    skb->len < v4packet_l3size + (int)sizeof(*icmph)) {
+ 	  nat46debug(0, "[nat46] Len short for ICMPv4 header");
+-	  goto done;
++	  goto out;
++	}
++	if (!pskb_may_pull(skb, v4packet_l3size + (int)sizeof(*icmph)))
++	  goto out;
++	hdr4 = ip_hdr(skb);
++	icmph = (struct icmphdr *)(((u8 *)hdr4) + v4packet_l3size);
++
++	/* nat46_fixup_icmp() edits the ICMP header in place but leaves the
++	 * checksum alone. Snapshot every word it can touch (type/code,
++	 * pointer, MTU) and fold the delta into the checksum now, so the
++	 * pseudoheader swap in ip6_update_csum() starts from a consistent
++	 * checksum (the embedded packet is NOT rewritten in this
++	 * direction; the snapshot/fold covers every word the fixup can
++	 * touch, including the upstream ICMPv6 parameter-pointer writes).
++	 * Word 1 is the checksum itself and is skipped. */
++	old_icmp_words[0] = ((u16 *)icmph)[0];
++	old_icmp_words[1] = ((u16 *)icmph)[1];
++	old_icmp_words[2] = ((u16 *)icmph)[2];
++	old_icmp_words[3] = ((u16 *)icmph)[3];
++
++	sport = dport = nat46_fixup_icmp(nat46, hdr4, skb);
++
++	for (i = 0; i < 4; i++) {
++	  if (i == 1)
++	    continue;
++	  icmph->checksum = csum16_upd(icmph->checksum, old_icmp_words[i], ((u16 *)icmph)[i]);
+ 	}
+-	sport = dport = nat46_fixup_icmp(nat46, hdr4, old_skb);
+ 	having_l4 = 1;
+ 	break;
++	}
+       default:
+ 	break;
+     }
+   } else {
+     if (IPPROTO_ICMP == hdr4->protocol) {
+       /* should not happen, we reassemble at beginning */
+-      goto done;
++      goto out;
+     }
+     dport = 0;
+     sport = 0;
+@@ -2053,18 +2813,116 @@ int nat46_ipv4_input(struct sk_buff *old_skb) {
+ 
+   if(!pairs_xlate_v4_to_v6_outer(nat46, hdr4, having_l4 ? &sport : NULL, having_l4 ? &dport : NULL, v6saddr, v6daddr)) {
+     nat46debug(0, "[nat46] Could not translate v4->v6");
+-    goto done;
++    goto out;
++  }
++
++  v6packet_l3size = IPV6HDRSIZE + (add_frag_header ? 8 : 0);
++  header_delta = v6packet_l3size - v4packet_l3size;
++
++  /* Fast path: no memcpy of the packet body. skb_cow_head() only runs
++   * when the existing headroom is too small; it may reallocate the
++   * buffer, so refresh hdr4 afterwards. */
++  if (header_delta > 0 && skb_headroom(skb) < header_delta) {
++    if (skb_cow_head(skb, header_delta)) {
++      nat46debug(0, "[nat46] Could not make headroom for v6 header");
++      if (is_gso_tcp) {
++        /* Nothing has been mutated yet (only ports were read), and
++         * the copy fallback below is not built for superpackets:
++         * segment the untouched skb and translate per segment. */
++        if (nat46_gso_segment_fallback(skb, nat46_ipv4_input)) {
++          if (own_skb) {
++            own_skb = 0;
++            err = 0;
++          } else {
++            err = -EINPROGRESS;
++          }
++        }
++        goto out;
++      }
++      goto use_copy;
++    }
++    hdr4 = ip_hdr(skb);
+   }
++  /* The new IPv6 header overwrites the old IPv4 header in place, so keep
++   * a snapshot of every field still needed below. */
++  v4hdr_saved = *hdr4;
++
++  memset(IP6CB(skb), 0, sizeof(struct inet6_skb_parm));
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5,4,0)
++  nf_reset(skb);
++#else
++  nf_reset_ct(skb);
++#endif
++
++  if (header_delta > 0)
++    skb_push(skb, header_delta);
++  else if (header_delta < 0)
++    skb_pull(skb, -header_delta);
++  skb_reset_network_header(skb);
++  skb_set_transport_header(skb, v6packet_l3size);
+ 
+-  new_skb = skb_copy(old_skb, GFP_ATOMIC);
++  hdr6 = ipv6_hdr(skb);
++  memset(hdr6, 0, v6packet_l3size);
++
++  /* build IPv6 header from the saved IPv4 fields (upstream 1aca482:
++   * ip_tos_ignore now covers the DS field in both directions) */
++  tclass = ip_tos_ignore ? 0 : ipv4_get_dsfield(&v4hdr_saved);
++  *(__be32 *)hdr6 = htonl(0x60000000 | (tclass << 20)) | flowlabel;
++  hdr6->payload_len = htons(l4_payload_len + (add_frag_header?8:0));
++  hdr6->nexthdr = v4hdr_saved.protocol;
++  hdr6->hop_limit = v4hdr_saved.ttl;
++  memcpy(&hdr6->saddr, v6saddr, 16);
++  memcpy(&hdr6->daddr, v6daddr, 16);
++
++  skb->protocol = htons(ETH_P_IPV6);
++
++  if (add_frag_header) {
++    struct frag_hdr *fh = (struct frag_hdr*)(hdr6 + 1);
++    fh->frag_off = htons(((ntohs(v4hdr_saved.frag_off) >> 13) & 7) + ((ntohs(v4hdr_saved.frag_off) & 0x1FFF) << 3));
++    fh->nexthdr = v4hdr_saved.protocol;
++    fh->identification = htonl(ntohs(v4hdr_saved.id));
++  }
++  /* Non-first fragments carry no L4 header: nothing to translate there.
++   * GSO passthrough: the aggregate seed is installed below instead. */
++  if (check_for_l4 && !is_gso_tcp)
++    ip6_update_csum(skb, hdr6, add_frag_header, v4hdr_saved.saddr, v4hdr_saved.daddr);
++
++  hdr6->nexthdr = add_frag_header ? NEXTHDR_FRAGMENT : v4hdr_saved.protocol;
++
++  if (is_gso_tcp) {
++    struct tcphdr *th = tcp_hdr(skb);
++    /* One translation for the whole superpacket: convert the GSO
++     * family (ECN bit preserved, eligibility allowed nothing else),
++     * leave gso_size/gso_segs untouched (L4 sizes do not change),
++     * and install the IPv6 aggregate-length partial seed. */
++    skb_shinfo(skb)->gso_type =
++      (skb_shinfo(skb)->gso_type & SKB_GSO_TCP_ECN) | SKB_GSO_TCPV6;
++    th->check = ~csum_ipv6_magic(&hdr6->saddr, &hdr6->daddr,
++                                 ntohs(hdr6->payload_len), IPPROTO_TCP, 0);
++    skb->ip_summed = CHECKSUM_PARTIAL;
++    skb->csum_start = skb_transport_header(skb) - skb->head;
++    skb->csum_offset = offsetof(struct tcphdr, check);
++  }
++
++  nat46debug(5, "about to send v6 packet, flags: %02x",  IP6CB(skb)->flags);
++  nat46_netdev_count_xmit(skb, indev);
++  netif_rx(skb);
++  err = own_skb ? 0 : -EINPROGRESS;
++  own_skb = 0;
++  goto out;
++
++use_copy:
++  /* Fallback: copy and expand the header, with a checked expansion.
++   * The snapshot is taken here too: the goto above skips the fast-path
++   * snapshot, and a failed skb_cow_head() left hdr4 unchanged. */
++  v4hdr_saved = *hdr4;
++  new_skb = skb_copy(skb, GFP_ATOMIC);
+   if (!new_skb) {
+     nat46debug(0, "[nat46] Could not copy v4 skb");
+-    goto done;
++    goto out;
+   }
+ 
+-  /* Remove any debris in the socket control block */
+   memset(IP6CB(new_skb), 0, sizeof(struct inet6_skb_parm));
+-  /* Remove netfilter references to IPv4 packet, new netfilter references will be created based on IPv6 packet */
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(5,4,0)
+   nf_reset(new_skb);
+ #else
+@@ -2077,7 +2935,7 @@ int nat46_ipv4_input(struct sk_buff *old_skb) {
+     if (pskb_expand_head(new_skb, header_delta, 0, GFP_ATOMIC)) {
+       nat46debug(0, "[nat46] Could not expand v4 skb for IPv6 header");
+       dev_kfree_skb_any(new_skb);
+-      goto done;
++      goto out;
+     }
+     skb_push(new_skb, header_delta);
+   } else if (header_delta < 0) {
+@@ -2088,41 +2946,41 @@ int nat46_ipv4_input(struct sk_buff *old_skb) {
+   skb_set_transport_header(new_skb, v6packet_l3size);
+ 
+   hdr6 = ipv6_hdr(new_skb);
+-  memset(hdr6, 0, sizeof(*hdr6) + (add_frag_header?8:0));
+-
+-  /* build IPv6 header */
+-  tclass = ip_tos_ignore ? 0 : ipv4_get_dsfield(hdr4); /* traffic class */
+-  *(__be32 *)hdr6 = htonl(0x60000000 | (tclass << 20)) | flowlabel; /* version, priority, flowlabel */
++  memset(hdr6, 0, v6packet_l3size);
+ 
+-  /* IPv6 length is a payload length, IPv4 is hdr+payload */
++  /* build IPv6 header (upstream 1aca482: ip_tos_ignore now covers the
++   * DS field in both directions; <net/dsfield.h> is included above) */
++  tclass = ip_tos_ignore ? 0 : ipv4_get_dsfield(&v4hdr_saved); /* traffic class */
++  *(__be32 *)hdr6 = htonl(0x60000000 | (tclass << 20)) | flowlabel;
+   hdr6->payload_len = htons(l4_payload_len + (add_frag_header?8:0));
+-  hdr6->nexthdr = hdr4->protocol;
+-  hdr6->hop_limit = hdr4->ttl;
++  hdr6->nexthdr = v4hdr_saved.protocol;
++  hdr6->hop_limit = v4hdr_saved.ttl;
+   memcpy(&hdr6->saddr, v6saddr, 16);
+   memcpy(&hdr6->daddr, v6daddr, 16);
+-
+   new_skb->protocol = htons(ETH_P_IPV6);
+ 
+   if (add_frag_header) {
+     struct frag_hdr *fh = (struct frag_hdr*)(hdr6 + 1);
+-    fh->frag_off = htons(((ntohs(hdr4->frag_off) >> 13) & 7) + ((ntohs(hdr4->frag_off) & 0x1FFF) << 3));
+-    fh->nexthdr = hdr4->protocol;
+-    fh->identification = htonl(ntohs(hdr4->id));
++    fh->frag_off = htons(((ntohs(v4hdr_saved.frag_off) >> 13) & 7) + ((ntohs(v4hdr_saved.frag_off) & 0x1FFF) << 3));
++    fh->nexthdr = v4hdr_saved.protocol;
++    fh->identification = htonl(ntohs(v4hdr_saved.id));
+   }
+-  ip6_update_csum(new_skb, hdr6, add_frag_header);
+-
+-  hdr6->nexthdr = add_frag_header ? NEXTHDR_FRAGMENT : hdr4->protocol;
+-
++  if (check_for_l4)
++    ip6_update_csum(new_skb, hdr6, add_frag_header, v4hdr_saved.saddr, v4hdr_saved.daddr);
+ 
+-  // FIXME: check if you can not fit the packet into the cached MTU
+-  // if (dst_mtu(skb_dst(new_skb))==0) { }
++  hdr6->nexthdr = add_frag_header ? NEXTHDR_FRAGMENT : v4hdr_saved.protocol;
+ 
+   nat46debug(5, "about to send v6 packet, flags: %02x",  IP6CB(new_skb)->flags);
+-  nat46_netdev_count_xmit(new_skb, old_skb->dev);
++  nat46_netdev_count_xmit(new_skb, indev);
+   netif_rx(new_skb);
+-
+-done:
+-  release_nat46_instance(nat46);
++  /* new_skb is consumed; 'skb' (our copy, if any) is no longer needed. */
++  err = 0;
++
++out:
++  if (own_skb)
++    dev_kfree_skb_any(skb);
++  if (own_skb)
++    err = 0; /* xmit still owns the original skb */
++  rcu_read_unlock();
+   return err;
+ }
+-
+diff --git a/nat46/modules/nat46-core.h b/nat46/modules/nat46-core.h
+index 0589ac9..fd97c76 100644
+--- a/nat46/modules/nat46-core.h
++++ b/nat46/modules/nat46-core.h
+@@ -70,6 +70,15 @@ typedef struct {
+ int nat46_ipv6_input(struct sk_buff *old_skb);
+ int nat46_ipv4_input(struct sk_buff *old_skb);
+ 
++/* Single-pass download fastpath (experimental prototype, see DESIGN.md):
++ * translate an IPv6 packet in place from a NF_INET_PRE_ROUTING hook and
++ * reinject it as IPv4 on @nat46dev via netif_receive_skb(). Returns 1 if
++ * the skb was consumed (the hook must then return NF_STOLEN), 0 if the
++ * packet was left untouched and the caller must NF_ACCEPT it so the stock
++ * path delivers it to nat46_ipv6_input() via the route to the nat46 dev.
++ * Caller must hold rcu_read_lock() (the instance is looked up under RCU). */
++int nat46_v6_fastpath(struct sk_buff *skb, struct net_device *nat46dev);
++
+ int nat46_set_ipair_config(nat46_instance_t *nat46, int ipair, char *buf, int count);
+ int nat46_set_config(nat46_instance_t *nat46, char *buf, int count);
+ 
+@@ -77,11 +86,19 @@ int nat46_get_ipair_config(nat46_instance_t *nat46, int ipair, char *buf, int co
+ int nat46_get_config(nat46_instance_t *nat46, char *buf, int count);
+ 
+ char *get_next_arg(char **ptail);
+-nat46_instance_t *get_nat46_instance(struct sk_buff *sk);
+-nat46_instance_t *get_nat46_instance_dev(struct net_device *dev);
++/* Datapath: call with rcu_read_lock() held; no reference is taken.
++ * (Replaces upstream get_nat46_instance() from 1647445.) */
++nat46_instance_t *nat46_get_instance_rcu(struct net_device *dev);
++/* Control path: returns the instance with a reference held.
++ * (Replaces upstream get_nat46_instance_dev() from 14efd84.) */
++nat46_instance_t *nat46_get_instance_ref(struct net_device *dev);
+ 
+ nat46_instance_t *alloc_nat46_instance(int npairs, nat46_instance_t *old, int from_ipair, int to_ipair, int remove_ipair);
+ nat46_instance_t *nat46_swap_instance(nat46_instance_t **slot, nat46_instance_t *new_nat46);
+ void release_nat46_instance(nat46_instance_t *nat46);
+ 
++/* Declared here, not in nat46-netdev.h: that header is included from
++ * nat46-glue.h before nat46_instance_t is defined in this one. */
++nat46_instance_t **netdev_nat46_instance_slot(struct net_device *dev);
++
+ #endif
+diff --git a/nat46/modules/nat46-glue.c b/nat46/modules/nat46-glue.c
+index 224ec76..6100f0b 100644
+--- a/nat46/modules/nat46-glue.c
++++ b/nat46/modules/nat46-glue.c
+@@ -18,6 +18,8 @@
+ #include "nat46-glue.h"
+ #include "nat46-core.h"
+ 
++/* Only the (rare) control path serializes on this lock. The datapath uses
++ * rcu_read_lock()/rcu_dereference() and takes no lock and no reference. */
+ static DEFINE_SPINLOCK(ref_lock);
+ static int is_valid_nat46(nat46_instance_t *nat46) {
+   return (nat46 && (nat46->sig == NAT46_SIGNATURE));
+@@ -48,65 +50,65 @@ nat46_instance_t *alloc_nat46_instance(int npairs, nat46_instance_t *old, int fr
+ }
+ 
+ 
+-nat46_instance_t *get_nat46_instance(struct sk_buff *sk) {
+-  nat46_instance_t *nat46;
+-  /* Read the pointer and take the reference in the same ref_lock section.
+-   * nat46_swap_instance() replaces the pointer under this lock, so the
+-   * instance cannot be freed between the read and refcount++. */
++/* Replace *slot with new_nat46 under ref_lock and hand back the previous
++ * instance. The caller must synchronize_rcu() and then drop the slot's
++ * reference with release_nat46_instance(). Reading the pointer *inside*
++ * the lock closes the race described in upstream PR #89 (the old code read
++ * it before taking the lock, so a concurrent replace could free it first).
++ * The release happens in the caller, after the lock is dropped, because
++ * release_nat46_instance() takes ref_lock itself; the pointer is replaced
++ * first, so the slot never points at freed memory (upstream 1647445,
++ * here in RCU form: RCU readers are covered by the caller's
++ * synchronize_rcu() instead of a refcount). */
++nat46_instance_t *nat46_swap_instance(nat46_instance_t **slot, nat46_instance_t *new_nat46) {
++  nat46_instance_t *old;
++
+   spin_lock_bh(&ref_lock);
+-  nat46 = netdev_nat46_instance(sk->dev);
+-  if (is_valid_nat46(nat46)) {
+-    nat46->refcount++;
+-    spin_unlock_bh(&ref_lock);
+-    return nat46;
+-  } else {
+-    spin_unlock_bh(&ref_lock);
+-    pr_err("[nat46] get_nat46_instance: Could not find a valid NAT46 instance!");
+-    return NULL;
+-  }
++  old = rcu_dereference_protected(*slot, lockdep_is_held(&ref_lock));
++  rcu_assign_pointer(*slot, new_nat46);
++  spin_unlock_bh(&ref_lock);
++  return old;
+ }
+ 
+-/* Like get_nat46_instance(), but look up the instance from a net_device
+- * instead of an skb. Return it with a reference held, or NULL if the device
+- * has no valid instance. The caller drops the reference with
+- * release_nat46_instance(). */
+-nat46_instance_t *get_nat46_instance_dev(struct net_device *dev) {
++/* Datapath lookup: the caller holds rcu_read_lock(), so the instance stays
++ * alive across the whole translation even if the control path swaps it out.
++ * No refcount is touched - this is the hot path (was 2 mutex ops/packet). */
++nat46_instance_t *nat46_get_instance_rcu(struct net_device *dev) {
++  nat46_instance_t *nat46 = rcu_dereference(*netdev_nat46_instance_slot(dev));
++  return is_valid_nat46(nat46) ? nat46 : NULL;
++}
++
++/* Control-path lookup: the reference is taken under ref_lock, in the same
++ * critical section as the pointer read, so it cannot point at freed memory.
++ * (Upstream 1647445/14efd84 form: get_nat46_instance{,_dev}(); here one
++ * device-based lookup serves both control paths and the config dump.) */
++nat46_instance_t *nat46_get_instance_ref(struct net_device *dev) {
+   nat46_instance_t *nat46;
+ 
+   spin_lock_bh(&ref_lock);
+-  nat46 = netdev_nat46_instance(dev);
++  nat46 = rcu_dereference_protected(*netdev_nat46_instance_slot(dev),
++                                    lockdep_is_held(&ref_lock));
+   if (is_valid_nat46(nat46)) {
+     nat46->refcount++;
+     spin_unlock_bh(&ref_lock);
+     return nat46;
+   }
+   spin_unlock_bh(&ref_lock);
+-  pr_err("[nat46] get_nat46_instance_dev: Could not find a valid NAT46 instance!\n");
++  pr_err("[nat46] nat46_get_instance_ref: Could not find a valid NAT46 instance!\n");
+   return NULL;
+ }
+ 
+-/* Replace *slot with new_nat46 under ref_lock and return the previous
+- * instance, or NULL if the slot was empty. The caller takes over the slot's
+- * reference to it and releases it with release_nat46_instance(). This is
+- * not done here because release_nat46_instance() takes ref_lock itself. */
+-nat46_instance_t *nat46_swap_instance(nat46_instance_t **slot, nat46_instance_t *new_nat46) {
+-  nat46_instance_t *old;
+-  spin_lock_bh(&ref_lock);
+-  old = *slot;
+-  *slot = new_nat46;
+-  spin_unlock_bh(&ref_lock);
+-  return old;
+-}
+-
+ void release_nat46_instance(nat46_instance_t *nat46) {
++  int free_it;
++
+   spin_lock_bh(&ref_lock);
+-  nat46->refcount--;
+-  if(0 == nat46->refcount) {
++  free_it = (0 == --nat46->refcount);
++  if (free_it)
+     nat46->sig = FREED_NAT46_SIGNATURE;
+-    spin_unlock_bh(&ref_lock);
++  spin_unlock_bh(&ref_lock);
++  if (free_it) {
+     pr_info("[nat46] release_nat46_instance: freeing nat46 instance with %d pairs\n", nat46->npairs);
+     kfree(nat46);
+     return;
+   }
+-  spin_unlock_bh(&ref_lock);
+ }
+diff --git a/nat46/modules/nat46-glue.h b/nat46/modules/nat46-glue.h
+index 69b2da0..4962e5e 100644
+--- a/nat46/modules/nat46-glue.h
++++ b/nat46/modules/nat46-glue.h
+@@ -21,6 +21,7 @@
+ #include <net/ip6_route.h>
+ #include <linux/inet.h>
+ #include <net/ip6_checksum.h>
++#include <linux/rcupdate.h>
+ #include "nat46-netdev.h"
+ 
+ 
+diff --git a/nat46/modules/nat46-module.c b/nat46/modules/nat46-module.c
+index 1482381..291e72f 100644
+--- a/nat46/modules/nat46-module.c
++++ b/nat46/modules/nat46-module.c
+@@ -35,6 +35,12 @@
+ #include <linux/proc_fs.h>      // for the proc filesystem
+ #include <linux/seq_file.h>     // for sequence files
+ 
++#include <linux/netdevice.h>
++#include <linux/netfilter.h>
++#include <linux/netfilter_ipv6.h>
++#include <linux/rcupdate.h>
++#include <net/netfilter/ipv6/nf_defrag_ipv6.h>
++
+ #include <net/ip.h>
+ #include <net/tcp.h>
+ #include <net/udp.h>
+@@ -46,6 +52,7 @@
+ #include <net/netns/generic.h>
+ 
+ #include "nat46-core.h"
++#include "nat46-module.h"
+ #include "nat46-netdev.h"
+ 
+ #define NAT46_PROC_NAME	"nat46"
+@@ -73,10 +80,48 @@ module_param(ip_tos_ignore, int, 0);
+ MODULE_PARM_DESC(ip_tos_ignore, "ignore IPv4/IPv6 DS field and set traffic class or TOS to zero (default=0)");
+ 
+ static DEFINE_MUTEX(add_del_lock);
++/* Serializes fastpath binding replacement/removal against
++ * nat46_netdev_destroy() (which calls nat46_fastpath_unbind_dev()).
++ * Lock order: add_del_lock -> nat46_bind_lock -> nf_defrag_ipv6's
++ * defrag6_mutex (taken inside nf_defrag_ipv6_enable/disable()).
++ * The PRE_ROUTING hook itself never takes nat46_bind_lock; it only
++ * reads the binding under RCU, so the synchronize_rcu()s below
++ * cannot deadlock against a hook callback. */
++static DEFINE_MUTEX(nat46_bind_lock);
++
++/*
++ * Single-pass download fastpath (experimental prototype, see DESIGN.md):
++ * an IPv6 PRE_ROUTING hook that translates MAP-domain packets arriving
++ * on the configured WAN underlay in place (nat46_v6_fastpath) instead of
++ * routing them to the nat46 netdev first.
++ *
++ * Priority NF_IP6_PRI_CONNTRACK-50 (-250): after the defrag hook
++ * (NF_IP6_PRI_CONNTRACK_DEFRAG, -400 -- verified in upstream v6.12
++ * net/ipv6/netfilter/nf_defrag_ipv6_hooks.c, ipv6_defrag_ops[]:
++ * .priority = NF_IP6_PRI_CONNTRACK_DEFRAG for both the PRE_ROUTING
++ * and LOCAL_OUT ops; fragments arrive reassembled, exactly as they
++ * do today at routing time) and after the raw table
++ * (NF_IP6_PRI_RAW, -300; fw4 raw prerouting still applies), but
++ * before conntrack (NF_IP6_PRI_CONNTRACK, -200; handled packets
++ * never create a v6 conntrack entry - the v4 conntrack is created
++ * after reinjection).
++ */
++#define NAT46_V6_FASTPATH_PRIO (NF_IP6_PRI_CONNTRACK - 50)
++
++struct nat46_wan_bind {
++	int underlay_ifindex;		/* ifindex of the WAN underlay dev */
++	struct net_device *nat46dev;	/* raw pointer, RCU+unbind lifetime */
++	char nat46dev_name[IFNAMSIZ];
++	char underlay_name[IFNAMSIZ];
++};
+ 
+ struct nat46_nsdata {
+ 	struct proc_dir_entry *proc_entry;
+ 	struct proc_dir_entry *proc_parent;
++	struct nf_hook_ops fastpath_hook;
++	int fastpath_hook_registered;
++	int fastpath_defrag_on;
++	struct nat46_wan_bind __rcu *fastpath_bind;
+ };
+ 
+ static unsigned int nat46_netid;
+@@ -91,6 +136,190 @@ static struct net *nat46_get_net(void)
+ 	return task->nsproxy->net_ns;
+ }
+ 
++static unsigned int nat46_v6_pre_routing_hook(void *priv, struct sk_buff *skb,
++					       const struct nf_hook_state *state)
++{
++	struct nat46_nsdata *nsdata = priv;
++	struct nat46_wan_bind *bind;
++	unsigned int verdict = NF_ACCEPT;
++
++	rcu_read_lock();
++	bind = rcu_dereference(nsdata->fastpath_bind);
++	/* Anti-loop guards, defence in depth (see nat46_v6_fastpath):
++	 * this hook is NFPROTO_IPV6-only and the reinjected packet is
++	 * ETH_P_IP on the nat46 device, so it cannot re-enter here;
++	 * state->in must be the bound underlay (not the nat46dev) and
++	 * the skb must still be IPv6. */
++	if (bind && state->in && state->in != bind->nat46dev &&
++	    state->in->ifindex == bind->underlay_ifindex &&
++	    skb->protocol == htons(ETH_P_IPV6) &&
++	    nat46_v6_fastpath(skb, bind->nat46dev))
++		verdict = NF_STOLEN;
++	rcu_read_unlock();
++	return verdict;
++}
++
++/* Clear the binding (if any) on @nat46dev and stop the lazy defrag hook
++ * once it is gone. Caller must hold nat46_bind_lock. The
++ * synchronize_rcu() waits for any hook callback still reading the old
++ * binding (hook callbacks never take nat46_bind_lock, so this cannot
++ * deadlock). nf_defrag_ipv6_disable() only decrements the per-netns
++ * user count (upstream nf_defrag_ipv6_hooks.c): if conntrack IPv6
++ * also enabled defrag, the hook stays registered for it. */
++static void nat46_fastpath_unbind_locked(struct net *net,
++					 struct nat46_nsdata *nsdata,
++					 struct net_device *nat46dev)
++{
++	struct nat46_wan_bind *bind, *old = NULL;
++
++	bind = rcu_dereference_protected(nsdata->fastpath_bind,
++					 lockdep_is_held(&nat46_bind_lock));
++	if (bind && bind->nat46dev == nat46dev) {
++		rcu_assign_pointer(nsdata->fastpath_bind, NULL);
++		old = bind;
++		if (nsdata->fastpath_defrag_on) {
++			nf_defrag_ipv6_disable(net);
++			nsdata->fastpath_defrag_on = 0;
++		}
++	}
++	if (old) {
++		synchronize_rcu();
++		kfree(old);
++		pr_info("nat46: fastpath binding removed for %s\n",
++		       nat46dev->name);
++	}
++}
++
++void nat46_fastpath_unbind_dev(struct net *net, struct net_device *dev)
++{
++	struct nat46_nsdata *nsdata;
++
++	if (!net || !dev)
++		return;
++	nsdata = net_generic(net, nat46_netid);
++	mutex_lock(&nat46_bind_lock);
++	nat46_fastpath_unbind_locked(net, nsdata, dev);
++	mutex_unlock(&nat46_bind_lock);
++}
++
++/* Clear whatever binding exists in this netns (namespace teardown). */
++static void nat46_fastpath_unbind_all(struct net *net)
++{
++	struct nat46_nsdata *nsdata = net_generic(net, nat46_netid);
++	struct nat46_wan_bind *bind, *old = NULL;
++
++	mutex_lock(&nat46_bind_lock);
++	bind = rcu_dereference_protected(nsdata->fastpath_bind,
++					 lockdep_is_held(&nat46_bind_lock));
++	if (bind) {
++		rcu_assign_pointer(nsdata->fastpath_bind, NULL);
++		old = bind;
++	}
++	if (nsdata->fastpath_defrag_on) {
++		nf_defrag_ipv6_disable(net);
++		nsdata->fastpath_defrag_on = 0;
++	}
++	mutex_unlock(&nat46_bind_lock);
++	if (old) {
++		synchronize_rcu();
++		kfree(old);
++	}
++}
++
++static int nat46_fastpath_set_wan(struct net *net, char *nat46dev_name,
++				  char *wan_name)
++{
++	struct nat46_nsdata *nsdata = net_generic(net, nat46_netid);
++	struct nat46_wan_bind *bind, *old;
++	struct net_device *nat46dev = NULL, *wan = NULL;
++	int ret = -ENODEV;
++
++	bind = kzalloc(sizeof(*bind), GFP_KERNEL);
++	if (!bind)
++		return -ENOMEM;
++
++	/* References are held only to resolve the devices safely here;
++	 * the binding intentionally keeps no permanent dev_hold (that
++	 * would block free_netdev()). Lifetime is RCU + unbind-before-
++	 * destroy (see nat46_fastpath_unbind_dev). */
++	nat46dev = nat46_lookup_dev(net, nat46dev_name, 1);
++	wan = nat46_lookup_dev(net, wan_name, 0);
++	if (!nat46dev || !wan) {
++		pr_warn("nat46: wan binding needs an existing "
++		       "nat46 device and underlay (got '%s' / '%s')\n",
++		       nat46dev_name, wan_name);
++		goto put_devs;
++	}
++	if (wan == nat46dev) {
++		/* Self-binding would make the hook match its own
++		 * reinjection device: refuse it at config time. */
++		pr_warn("nat46: wan binding underlay '%s' is "
++		       "the nat46 device itself; refusing\n", wan_name);
++		ret = -EINVAL;
++		goto put_devs;
++	}
++
++	bind->underlay_ifindex = wan->ifindex;
++	bind->nat46dev = nat46dev;
++	snprintf(bind->nat46dev_name, sizeof(bind->nat46dev_name), "%s",
++		 nat46dev->name);
++	snprintf(bind->underlay_name, sizeof(bind->underlay_name), "%s",
++		 wan->name);
++
++	mutex_lock(&nat46_bind_lock);
++	old = rcu_dereference_protected(nsdata->fastpath_bind,
++					lockdep_is_held(&nat46_bind_lock));
++	rcu_assign_pointer(nsdata->fastpath_bind, bind);
++	if (!nsdata->fastpath_defrag_on) {
++		/* Lazy: fragments must be reassembled before our hook
++		 * (priority -250 > defrag -400) only while the fastpath
++		 * is bound; leave other netns behaviour untouched.
++		 * nf_defrag_ipv6_enable() is refcounted per netns
++		 * upstream; if conntrack IPv6 already enabled it, this
++		 * just bumps the count. */
++		if (nf_defrag_ipv6_enable(net) == 0)
++			nsdata->fastpath_defrag_on = 1;
++		else
++			pr_warn("nat46: nf_defrag_ipv6_enable "
++			       "failed; fragmented MAP traffic will use "
++			       "the stock per-fragment path\n");
++	}
++	mutex_unlock(&nat46_bind_lock);
++	if (old) {
++		synchronize_rcu();
++		kfree(old);
++	}
++	if (!nsdata->fastpath_hook_registered)
++		pr_warn("nat46: fastpath hook not registered in "
++		       "this netns; binding '%s' is inert\n", nat46dev_name);
++	pr_info("nat46: fastpath binding %s <- %s (ifindex %d)\n",
++	       nat46dev->name, wan->name, wan->ifindex);
++	ret = 0;
++
++put_devs:
++	if (wan)
++		dev_put(wan);
++	if (nat46dev)
++		dev_put(nat46dev);
++	if (ret)
++		kfree(bind);
++	return ret;
++}
++
++static int nat46_fastpath_clear_wan(struct net *net, char *nat46dev_name)
++{
++	struct net_device *nat46dev;
++	int ret = -ENODEV;
++
++	nat46dev = nat46_lookup_dev(net, nat46dev_name, 1);
++	if (nat46dev) {
++		nat46_fastpath_unbind_dev(net, nat46dev);
++		dev_put(nat46dev);
++		ret = 0;
++	}
++	return ret;
++}
++
+ static int nat46_proc_show(struct seq_file *m, void *v)
+ {
+ 	struct net *net;
+@@ -187,6 +416,25 @@ static ssize_t nat46_proc_write(struct file *file, const char __user *buffer,
+ 			mutex_lock(&add_del_lock);
+ 			nat46_remove(net, devname, tail);
+ 			mutex_unlock(&add_del_lock);
++		} else if (0 == strcmp(arg_name, "wan")) {
++			char *wanname;
++
++			devname = get_devname(&tail);
++			wanname = get_devname(&tail);
++			if (devname && wanname) {
++				pr_info("nat46: fastpath binding %s <- %s\n", devname, wanname);
++				mutex_lock(&add_del_lock);
++				nat46_fastpath_set_wan(net, devname, wanname);
++				mutex_unlock(&add_del_lock);
++			}
++		} else if (0 == strcmp(arg_name, "nowan")) {
++			devname = get_devname(&tail);
++			if (devname) {
++				pr_info("nat46: removing fastpath binding for %s\n", devname);
++				mutex_lock(&add_del_lock);
++				nat46_fastpath_clear_wan(net, devname);
++				mutex_unlock(&add_del_lock);
++			}
+ 		}
+ 	}
+ 
+@@ -229,6 +477,24 @@ static int __net_init nat46_ns_init(struct net *net)
+ 			return -ENOMEM;
+ 		}
+ 	}
++
++	/* Single-pass fastpath hook (see DESIGN.md). Registration failure
++	 * is non-fatal: without it the fastpath binding stays inert and
++	 * all traffic uses the stock xmit path. */
++	nsdata->fastpath_hook.hook = nat46_v6_pre_routing_hook;
++	nsdata->fastpath_hook.pf = NFPROTO_IPV6;
++	nsdata->fastpath_hook.hooknum = NF_INET_PRE_ROUTING;
++	nsdata->fastpath_hook.priority = NAT46_V6_FASTPATH_PRIO;
++	/* No .owner: struct nf_hook_ops has no owner field in 6.12
++	 * (upstream netfilter modules just don't set one; the hook is
++	 * unregistered in nat46_ns_exit() before the module can go). */
++	nsdata->fastpath_hook.priv = nsdata;
++	if (nf_register_net_hook(net, &nsdata->fastpath_hook)) {
++		pr_warn("nat46: v6 fastpath hook registration "
++		       "failed; fastpath disabled in this netns\n");
++	} else {
++		nsdata->fastpath_hook_registered = 1;
++	}
+ 	return 0;
+ }
+ 
+@@ -236,9 +502,18 @@ static void __net_exit nat46_ns_exit(struct net *net)
+ {
+ 	struct nat46_nsdata *nsdata;
+ 
+-	nat46_destroy_all(net);
+-
+ 	nsdata = net_generic(net, nat46_netid);
++	/* Stop the hook and drop the binding (and the lazy defrag hook)
++	 * BEFORE destroying devices: no callback may dereference the
++	 * nsdata or a nat46 device past this point. */
++	if (nsdata->fastpath_hook_registered) {
++		nf_unregister_net_hook(net, &nsdata->fastpath_hook);
++		nsdata->fastpath_hook_registered = 0;
++		synchronize_rcu();
++	}
++	nat46_fastpath_unbind_all(net);
++
++	nat46_destroy_all(net);
+ 	if (nsdata->proc_parent) {
+ 		if (nsdata->proc_entry) {
+ 			remove_proc_entry(NAT46_CONTROL_PROC_NAME, nsdata->proc_parent);
+diff --git a/nat46/modules/nat46-module.h b/nat46/modules/nat46-module.h
+index 9f06c13..036c5c2 100644
+--- a/nat46/modules/nat46-module.h
++++ b/nat46/modules/nat46-module.h
+@@ -16,3 +16,9 @@
+ extern int debug;
+ extern int zero_csum_pass;
+ extern int ip_tos_ignore;
++
++/* Single-pass fastpath (see DESIGN.md): drop any fastpath binding that
++ * points at @dev. Called from nat46_netdev_destroy() BEFORE the device
++ * is unregistered/freed; internally synchronize_rcu()s so the
++ * PRE_ROUTING hook can no longer dereference @dev when it returns. */
++void nat46_fastpath_unbind_dev(struct net *net, struct net_device *dev);
+diff --git a/nat46/modules/nat46-netdev.c b/nat46/modules/nat46-netdev.c
+index 63beb48..5077e00 100644
+--- a/nat46/modules/nat46-netdev.c
++++ b/nat46/modules/nat46-netdev.c
+@@ -74,10 +74,13 @@ static netdev_tx_t nat46_netdev_xmit(struct sk_buff *skb, struct net_device *dev
+ 
+ 	dev->stats.rx_packets++;
+ 	dev->stats.rx_bytes += skb->len;
++	/* else if: in-place translation changes skb->protocol on this very
++	 * skb, so a second independent if would translate it back. A nonzero
++	 * return means the skb was handed to netif_rx()/defrag and must NOT be
++	 * freed here (P3 in-place path returns -EINPROGRESS). */
+ 	if(ETH_P_IP == ntohs(skb->protocol)) {
+ 		ret = nat46_ipv4_input(skb);
+-	}
+-	if(ETH_P_IPV6 == ntohs(skb->protocol)) {
++	} else if(ETH_P_IPV6 == ntohs(skb->protocol)) {
+ 		ret = nat46_ipv6_input(skb);
+ 	}
+ 	if(0 == ret) {
+@@ -96,14 +99,22 @@ void *netdev_nat46_instance(struct net_device *dev) {
+ 	return priv->nat46;
+ }
+ 
+-static void netdev_nat46_set_instance(struct net_device *dev, nat46_instance_t *new_nat46) {
++nat46_instance_t **netdev_nat46_instance_slot(struct net_device *dev) {
+ 	nat46_netdev_priv_t *priv = netdev_priv(dev);
+-	/* Replace the instance under ref_lock, then release the old one.
+-	 * Because the pointer is replaced first, priv->nat46 never points
+-	 * at freed memory; the old instance is freed when its last
+-	 * reference is dropped. */
+-	nat46_instance_t *old = nat46_swap_instance(&priv->nat46, new_nat46);
++	return &priv->nat46;
++}
++
++static void netdev_nat46_set_instance(struct net_device *dev, nat46_instance_t *new_nat46) {
++	nat46_instance_t **slot = netdev_nat46_instance_slot(dev);
++	nat46_instance_t *old = nat46_swap_instance(slot, new_nat46);
++
++	/* The pointer is replaced first (nat46_swap_instance), so the slot
++	 * never points at freed memory. Then wait for in-flight datapath
++	 * readers of the old instance before dropping the slot's reference:
++	 * they hold rcu_read_lock(), not a refcount, so this is what keeps
++	 * the object alive for them (upstream 1647445, in RCU form). */
+ 	if (old) {
++		synchronize_rcu();
+ 		release_nat46_instance(old);
+ 	}
+ }
+@@ -115,13 +126,25 @@ static void nat46_netdev_setup(struct net_device *dev)
+ 
+ 	memset(priv, 0, sizeof(*priv));
+ 	priv->sig = NAT46_DEVICE_SIGNATURE;
+-	priv->nat46 = nat46;
++	rcu_assign_pointer(priv->nat46, nat46);
+ 
+ 	dev->netdev_ops = &nat46_netdev_ops;
+ 	dev->type = ARPHRD_NONE;
+ 	dev->hard_header_len = 0;
+ 	dev->addr_len = 0;
+ 	dev->mtu = 16384; /* iptables does reassembly. Rather than using ETH_DATA_LEN, let's try to get as much mileage as we can with the Linux stack */
++	/* Worst v4->v6 growth: a 40-byte IPv6 header (+8-byte frag
++	 * header, only for fragmented traffic which never takes the
++	 * GSO path) replacing a minimum 20-byte IPv4 header. */
++	dev->needed_headroom = IPV6HDRSIZE + 8 - IPV4HDRSIZE;
++	/* Largest aggregate either family can carry in its 16-bit
++	 * length field, plus its header. The defaults left by
++	 * alloc_netdev (65536 for both) would make
++	 * validate_xmit_skb() segment a maximum-size IPv6 aggregate
++	 * (65535 + 40 bytes) before xmit; the datapath still guards
++	 * the v6->v4 total-length overflow explicitly. */
++	dev->gso_max_size = 65535 + IPV6HDRSIZE;
++	dev->gso_ipv4_max_size = 65535 + IPV4HDRSIZE;
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(6,12,0)
+ 	dev->features = NETIF_F_NETNS_LOCAL;
+ #elif LINUX_VERSION_CODE < KERNEL_VERSION(6,12,114) || \
+@@ -130,6 +153,52 @@ static void nat46_netdev_setup(struct net_device *dev)
+ #else
+ 	dev->netns_immutable = true;
+ #endif
++	/* GSO passthrough (patch 004). Without these, validate_xmit_skb()
++	 * segments every GRO/TSO superpacket on this device before
++	 * xmit and each segment pays the full translation plus a second
++	 * stack traversal. The set is deliberately minimal:
++	 *  - NETIF_F_SG: superpackets stay non-linear (payload frags are
++	 *    never touched; only the fixed headers are pulled linear).
++	 *  - NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM (not HW_CSUM): required
++	 *    for harmonize_features() to keep the GSO mask at all, and
++	 *    they make skb_csum_hwoffload_help() leave CHECKSUM_PARTIAL
++	 *    TCP/UDP packets alone (csum_offset check) instead of
++	 *    completing the checksum over the payload here. Other
++	 *    protocols/offsets still get the software completion, as
++	 *    before. The datapath handles PARTIAL by translating the
++	 *    seed (non-GSO) or rewriting it (GSO).
++	 *  - NETIF_F_TSO | NETIF_F_TSO6 | NETIF_F_TSO_ECN: exactly the
++	 *    gso_type bits the datapath converts (TCPV4<->TCPV6, ECN
++	 *    preserved). No GSO_ROBUST (DODGY), no GSO_UDP_L4, no SCTP
++	 *    and no FRAGLIST: skbs with those types are segmented by
++	 *    validate_xmit_skb() before xmit, i.e. they keep today's
++	 *    behaviour by construction.
++	 *  - NETIF_F_TSO_MANGLEID: needed so that TCPV4|FIXEDID skbs
++	 *    reach xmit at all. net_gso_ok() requires every gso_type
++	 *    bit to have a matching feature bit, and tcp4_gro_complete()
++	 *    sets FIXEDID on ordinary DF client aggregates (shared IP
++	 *    ID); without this bit validate_xmit_skb() segments every
++	 *    such upload superpacket before nat46 sees it. This is
++	 *    safe here: gso_features_check() strips MANGLEID again for
++	 *    non-DF TCPv4 (those keep the segmented behaviour), the
++	 *    datapath accepts FIXEDID only in the v4->v6 direction and
++	 *    drops the bit in the conversion (IPv6 has no ID field),
++	 *    and in the v6->v4 direction FIXEDID remains rejected and
++	 *    takes nat46's explicit segmentation fallback.
++	 *  - vlan_features = features: netif_skb_features() intersects
++	 *    the feature set with vlan_features when an skb still
++	 *    carries a VLAN tag; the registration default (HIGHDMA
++	 *    only) would strip SG/CSUM/TSO and force segmentation of
++	 *    an otherwise passthrough-eligible superpacket. nat46
++	 *    ignores vlan_all (data is already at IP level), so
++	 *    mirroring features here is safe and a no-op in the
++	 *    normal untagged case.
++	 */
++	dev->features |= NETIF_F_SG | NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM |
++			 NETIF_F_TSO | NETIF_F_TSO6 | NETIF_F_TSO_ECN |
++			 NETIF_F_TSO_MANGLEID;
++	dev->hw_features = dev->features;
++	dev->vlan_features = dev->features;
+ 	dev->flags = IFF_NOARP | IFF_POINTOPOINT;
+ }
+ 
+@@ -191,6 +260,11 @@ err:
+ 
+ static void nat46_netdev_destroy(struct net_device *dev)
+ {
++	/* Drop any single-pass fastpath binding pointing at this device
++	 * BEFORE unregister/free: the PRE_ROUTING hook dereferences the
++	 * stored pointer inside an RCU section, and the unbind's
++	 * synchronize_rcu() is what makes the free below safe. */
++	nat46_fastpath_unbind_dev(dev_net(dev), dev);
+ 	dev->flags &= ~IFF_UP;
+ 	netif_stop_queue(dev);
+ 	netdev_nat46_set_instance(dev, NULL);
+@@ -208,6 +282,30 @@ static int is_nat46(struct net_device *dev) {
+ 	return (priv && (NAT46_DEVICE_SIGNATURE == priv->sig));
+ }
+ 
++struct net_device *nat46_lookup_dev(struct net *net, char *name, int nat46_only)
++{
++	struct net_device *dev;
++	struct net_device *out = NULL;
++
++	if (!net || !name)
++		return NULL;
++	dev_lock_list();
++	dev = first_net_device(net);
++	while (dev) {
++		if ((0 == strcmp(dev->name, name)) && (!nat46_only || is_nat46(dev))) {
++			/* A device still linked in dev_base holds a reference
++			 * from registration, so this increment (same pattern as
++			 * dev_get_by_name()) cannot resurrect a dying device. */
++			dev_hold(dev);
++			out = dev;
++			break;
++		}
++		dev = next_net_device(dev);
++	}
++	dev_unlock_list();
++	return out;
++}
++
+ static struct net_device *find_dev(struct net *net, char *name) {
+ 	struct net_device *dev;
+ 	struct net_device *out = NULL;
+@@ -259,22 +357,26 @@ int nat46_insert(struct net *net, char *devname, char *buf) {
+ 	struct net_device *dev = find_dev(net, devname);
+ 	int ret = -1;
+ 	if(dev) {
+-		nat46_instance_t *nat46 = netdev_nat46_instance(dev);
++		nat46_instance_t *nat46 = nat46_get_instance_ref(dev);
++		if (!nat46)
++			return -1;
+ 		nat46_instance_t *nat46_new = alloc_nat46_instance(nat46->npairs+1, nat46, 0, 1, -1);
+ 		if(nat46_new) {
+-			/* Parse the new rule into nat46_new before the
+-			 * packet path can see it, and publish it only if
+-			 * the whole rule was accepted. On failure nat46_new
+-			 * is released and the live instance is unchanged. */
++			/* Parse the new rule into the private copy before the
++			 * packet path can see it, and publish it only if the
++			 * whole rule was accepted (upstream 9d951fc). On
++			 * failure the copy is released and the live instance
++			 * is unchanged, so the RCU datapath sees either the
++			 * old rules or a complete new rule, never a partial one. */
+ 			ret = nat46_set_ipair_config(nat46_new, 0, buf, strlen(buf));
+-			if (0 == ret) {
++			if (0 == ret)
+ 				netdev_nat46_set_instance(dev, nat46_new);
+-			} else {
++			else
+ 				release_nat46_instance(nat46_new);
+-			}
+ 		} else {
+ 			pr_err("Could not insert a new rule on device %s\n", devname);
+ 		}
++		release_nat46_instance(nat46);
+ 	}
+ 	return ret;
+ }
+@@ -282,21 +384,24 @@ int nat46_insert(struct net *net, char *devname, char *buf) {
+ int nat46_configure(struct net *net, char *devname, char *buf) {
+ 	struct net_device *dev = find_dev(net, devname);
+ 	if(dev) {
+-		nat46_instance_t *nat46 = netdev_nat46_instance(dev);
+-		/* Apply the update to a private copy (nat46_new) instead of the
+-		 * live rule table, so the packet path sees either the old
+-		 * rules or the complete new rules. A rejected update leaves
+-		 * the live rules unchanged. */
+-		nat46_instance_t *nat46_new = alloc_nat46_instance(nat46->npairs, nat46, 0, 0, -1);
++		nat46_instance_t *nat46 = nat46_get_instance_ref(dev);
+ 		int ret = -1;
++		if (!nat46)
++			return -1;
++		/* Copy-on-write: nat46_set_config() edits rules in place, which
++		 * an RCU reader could observe half-updated. Build and publish a
++		 * complete replacement instead, only if the whole update parsed
++		 * (upstream 9d951fc); a rejected update leaves the live rules
++		 * unchanged. */
++		nat46_instance_t *nat46_new = alloc_nat46_instance(nat46->npairs, nat46, 0, 0, -1);
+ 		if(nat46_new) {
+ 			ret = nat46_set_config(nat46_new, buf, strlen(buf));
+-			if (0 == ret) {
++			if (0 == ret)
+ 				netdev_nat46_set_instance(dev, nat46_new);
+-			} else {
++			else
+ 				release_nat46_instance(nat46_new);
+-			}
+ 		}
++		release_nat46_instance(nat46);
+ 		return ret;
+ 	} else {
+ 		return -1;
+@@ -313,8 +418,10 @@ int nat46_remove(struct net *net, char *devname, char *buf) {
+ 	int i;
+ 
+ 	if((dev = find_dev(net, devname)) == NULL ||
+-	   (nat46 = netdev_nat46_instance(dev)) == NULL ||
++	   (nat46 = nat46_get_instance_ref(dev)) == NULL ||
+ 	   (nat46_remove = alloc_nat46_instance(1, NULL, -1, -1, -1)) == NULL) {
++		if (nat46)
++			release_nat46_instance(nat46);
+ 		return ret;
+ 	}
+ 
+@@ -340,26 +447,30 @@ int nat46_remove(struct net *net, char *devname, char *buf) {
+ 		}
+ 	}
+ 	release_nat46_instance(nat46_remove);
++	release_nat46_instance(nat46);
+ 	return ret;
+ }
+ 
+ void nat64_show_all_configs(struct net *net, struct seq_file *m) {
+         struct net_device *dev;
+ 	dev_lock_list();
++	/* Explicit RCU section also on < 6.9, where dev_lock_list() is the
++	 * dev_base_lock read lock instead of rcu_read_lock(). Nesting is
++	 * harmless. No refcount is taken here. */
++	rcu_read_lock();
+ 	dev = first_net_device(net);
+ 	while (dev) {
+-		/* Hold a reference while formatting, because a concurrent
+-		 * config, insert, remove or del can replace or clear this
+-		 * instance and release it. Skip non-nat46 devices and devices
+-		 * that have no valid instance, such as one being deleted. */
+-		nat46_instance_t *nat46 = is_nat46(dev) ? get_nat46_instance_dev(dev) : NULL;
++		/* Hold the instance alive while formatting: a concurrent
++		 * config, insert, remove or del can replace or clear it
++		 * (upstream 14efd84 holds a refcount; here the enclosing
++		 * rcu_read_lock() plus synchronize_rcu() in
++		 * netdev_nat46_set_instance() provide the same guarantee).
++		 * Devices with no valid instance (e.g. being deleted) are
++		 * skipped. GFP_ATOMIC because sleeping inside RCU is illegal. */
++		nat46_instance_t *nat46 = is_nat46(dev) ? nat46_get_instance_rcu(dev) : NULL;
+ 		if(nat46) {
+ 			int ipair = -1;
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,9,0)
+ 			char *buf = kmalloc(NAT46_CFG_BUFLEN + 1, GFP_ATOMIC);
+-#else
+-			char *buf = kmalloc(NAT46_CFG_BUFLEN + 1, GFP_KERNEL);
+-#endif
+ 			seq_printf(m, "add %s\n", dev->name);
+ 			if(buf) {
+ 				for(ipair = 0; ipair < nat46->npairs; ipair++) {
+@@ -373,10 +484,11 @@ void nat64_show_all_configs(struct net *net, struct seq_file *m) {
+ 				seq_printf(m,"\n");
+ 				kfree(buf);
+ 			}
+-			release_nat46_instance(nat46);
++			/* No reference was taken (RCU lookup): nothing to release. */
+ 		}
+ 		dev = next_net_device(dev);
+ 	}
++	rcu_read_unlock();
+ 	dev_unlock_list();
+ 
+ }
+diff --git a/nat46/modules/nat46-netdev.h b/nat46/modules/nat46-netdev.h
+index 75c4d4f..6692496 100644
+--- a/nat46/modules/nat46-netdev.h
++++ b/nat46/modules/nat46-netdev.h
+@@ -25,4 +25,8 @@ void nat46_destroy_all(struct net *net);
+ void nat64_show_all_configs(struct net *net, struct seq_file *m);
+ void nat46_netdev_count_xmit(struct sk_buff *skb, struct net_device *dev);
+ void *netdev_nat46_instance(struct net_device *dev);
++/* Find a device by name in @net (optionally restricted to nat46 devices)
++ * and return it with a reference held (dev_get_by_name()-style), or NULL.
++ * The caller must dev_put() the result. */
++struct net_device *nat46_lookup_dev(struct net *net, char *name, int nat46_only);
+ 

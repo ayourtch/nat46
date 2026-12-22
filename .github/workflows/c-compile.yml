@@ -4,12 +4,27 @@ on:
   - workflow_dispatch
 
 name: C/C++ CI prototype
-  
+
+# Least privilege: this workflow only reads the repo. No secrets used.
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    # Pinned by commit SHA (actions/checkout v4.2.2) so a moved tag
+    # cannot silently change the checkout code.
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+    - name: userspace checksum/GSO/in-place models (Python)
+      run: |
+        python3 tests/csum_model.py
+        python3 tests/gso_model.py
+        python3 tests/inplace_model.py
+    - name: userspace P1 checksum model (C)
+      run: |
+        cc -O2 -Wall -Wextra -Werror -o "$RUNNER_TEMP/csum_model" tests/csum_model.c
+        "$RUNNER_TEMP/csum_model"
     - name: build the NAT46 module
       run: |
         cd nat46/modules
@@ -17,10 +32,60 @@ jobs:
     - name: Install kvm
       run: |
         sudo apt-get update
-        sudo apt-get install qemu-system-x86
+        # cpio/jq/curl are preflighted (and required) by run-test-harness;
+        # install them explicitly instead of relying on the runner image.
+        sudo apt-get install -y qemu-system-x86 cpio jq curl xz-utils zstd
     - name: Install and run test harness
+      # Blocking when KVM is usable. The valid-checksum vector in
+      # test-harness was fixed (input TCP checksum 60784, expected
+      # translated 22663; the old 60790/+6 vector now lives in the
+      # explicit tests/badcsum case expecting 22669 under P1), so a
+      # harness failure here is a real failure, not the known
+      # checksum mismatch. It was previously continue-on-error for
+      # exactly that mismatch.
+      #
+      # Caveat: ubuntu-latest runners do not guarantee /dev/kvm
+      # access. If KVM is absent/unusable the step warns and skips
+      # instead of failing spuriously; if KVM is present and the
+      # harness fails, the build fails.
+      #
+      # Kernel caveat: test-harness/run-test-harness boots the
+      # *runner/host* kernel and modules (/boot, /lib/modules for
+      # $(uname -r) below), NOT the 6.12.112 deployment target.
+      # The module built above is therefore exercised against the
+      # runner kernel here; pinning a 6.12.112 kernel+modules tree
+      # via KERNEL_FILE/KERNEL_MODULE_PATH is a follow-up.
       run: |
+        echo "runner kernel (harness boots this, not 6.12.112): $(uname -r)"
+        # Full environment guard: skip (with a warning) only for missing
+        # runner infrastructure -- KVM device, kernel image, module tree
+        # or a required module -- never for a harness/test failure when
+        # the environment is complete. Hosted ubuntu-latest runners
+        # generally lack /dev/kvm and a usable /boot+modules pair, so in
+        # practice this step usually skips; a KVM-capable runner is
+        # needed for real blocking coverage.
+        if [ ! -e /dev/kvm ]; then
+          echo "::warning::/dev/kvm not present on this runner; skipping KVM test harness (environment, not code)"
+          exit 0
+        fi
+        if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+          echo "::warning::/dev/kvm present but not readable/writable; skipping KVM test harness (environment, not code)"
+          exit 0
+        fi
+        KVER=$(uname -r)
+        if [ ! -r "/boot/vmlinuz-$KVER" ] && [ ! -r "/boot/vmlinux-$KVER" ] && [ ! -r "/boot/linux-$KVER" ]; then
+          echo "::warning::no readable kernel image for $KVER under /boot; skipping KVM test harness (environment, not code)"
+          exit 0
+        fi
+        if [ ! -d "/lib/modules/$KVER" ]; then
+          echo "::warning::no module tree /lib/modules/$KVER on this runner; skipping KVM test harness (environment, not code)"
+          exit 0
+        fi
+        for m in netfs 9pnet 9pnet_virtio 9p nf_defrag_ipv6; do
+          if ! find "/lib/modules/$KVER" -name "$m.ko*" -print -quit | grep -q .; then
+            echo "::warning::required module $m (.ko/.ko.xz/.ko.zst/.ko.gz) not found under /lib/modules/$KVER; skipping KVM test harness (environment, not code)"
+            exit 0
+          fi
+        done
         cd test-harness
         ./run-test-harness
-
-

@@ -1,13 +1,34 @@
 #!/bin/sh
-set -eux
-TESTNAME=$1
+set -eu
+TESTNAME=${1:?usage: check-test-result <testname>}
 
-rm -f /tmp/expected.jsonl
-rm -f /tmp/captured.jsonl
+# Validate the test name (no path traversal; test names are plain
+# directory names under tests/, e.g. "basic", "badcsum").
+case "$TESTNAME" in
+    ''|.|..|*[!A-Za-z0-9._-]*)
+        echo "check-test-result: invalid test name: '$TESTNAME'" >&2
+        exit 1
+        ;;
+esac
 
+# Resolve paths relative to this script's parent (test-harness/), so the
+# result does not depend on the caller's working directory.
+HARNESS_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+EXPECTED="$HARNESS_DIR/test-data/expected/${TESTNAME}.jsonl"
+CAPTURED="$HARNESS_DIR/test-data/captured/${TESTNAME}.jsonl"
 
-jq 'del(.timestamp_us)' test-data/expected/${TESTNAME}.jsonl >/tmp/expected.jsonl
-jq 'del(.timestamp_us)' test-data/captured/${TESTNAME}.jsonl >/tmp/captured.jsonl
+command -v jq >/dev/null 2>&1 || { echo "check-test-result: jq not found" >&2; exit 1; }
+[ -f "$EXPECTED" ] || { echo "check-test-result: missing expected file: $EXPECTED" >&2; exit 1; }
+[ -f "$CAPTURED" ] || { echo "check-test-result: missing captured file: $CAPTURED" >&2; exit 1; }
 
-diff -c /tmp/expected.jsonl /tmp/captured.jsonl
+# One temp dir, trap installed before creating any files in it, so a
+# failure cannot leak the first temp file.
+TMPDIR_WORK=$(mktemp -d)
+trap 'rm -rf "$TMPDIR_WORK"' EXIT INT TERM
+EXPECTED_TMP="$TMPDIR_WORK/expected.jsonl"
+CAPTURED_TMP="$TMPDIR_WORK/captured.jsonl"
 
+jq 'del(.timestamp_us)' "$EXPECTED" > "$EXPECTED_TMP"
+jq 'del(.timestamp_us)' "$CAPTURED" > "$CAPTURED_TMP"
+
+diff -c "$EXPECTED_TMP" "$CAPTURED_TMP"

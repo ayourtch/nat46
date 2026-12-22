@@ -1,0 +1,116 @@
+#!/bin/sh
+# 20-nat46-singlepass - enable the nat46 single-pass fastpath (patch 006)
+# when the MAP-T interface comes up, disable it when it goes down.
+#
+# Install on the router as /etc/hotplug.d/iface/20-nat46-singlepass (chmod +x).
+# Requires the nat46 module built with patch 006 and the MAP device created
+# by netifd (proto map). See docs/SINGLE-PASS.md.
+#
+# Configuration (environment wins over config file; file lines are plain
+# KEY=value assignments sourced by the shell -- keep it trusted/local):
+#   NAT46_SINGLEPASS_CONF=/etc/nat46-singlepass.conf
+#   MAPDEV=map-wan6_4  UNDERLAY=eth1.101  MAP_IF=wan6_4
+#   NAT46_CTRL=/proc/net/nat46/control
+# Example /etc/nat46-singlepass.conf:
+#   MAPDEV=map-wan6_4
+#   UNDERLAY=eth1.101
+#
+# Failure handling: the exit code of writes to $NAT46_CTRL is checked (with
+# the robustness kernel fix, a failed bind returns an error). A "bind" is
+# logged only after a successful write; failures are logged as ERROR and
+# this script exits 1. The preceding nowan (idempotent rebind) may legitimately
+# fail when nothing is bound, so its failure is a warning, not an error.
+
+TAG=nat46-singlepass
+CONF=${NAT46_SINGLEPASS_CONF:-/etc/nat46-singlepass.conf}
+# Precedence: environment > config file > built-in defaults. Save any
+# variable already present in the environment BEFORE sourcing the file
+# (sourcing would otherwise overwrite it), then restore the saved ones.
+_sv() { # $1 = name; echoes __UNSET__ if unset in the environment
+	eval "printf '%s' \"\${$1-__UNSET__}\""
+}
+_env_MAPDEV=$(_sv MAPDEV); _env_UNDERLAY=$(_sv UNDERLAY)
+_env_MAP_IF=$(_sv MAP_IF); _env_NAT46_CTRL=$(_sv NAT46_CTRL)
+[ -f "$CONF" ] && . "$CONF"
+[ "$_env_MAPDEV" != __UNSET__ ] && MAPDEV=$_env_MAPDEV
+[ "$_env_UNDERLAY" != __UNSET__ ] && UNDERLAY=$_env_UNDERLAY
+[ "$_env_MAP_IF" != __UNSET__ ] && MAP_IF=$_env_MAP_IF
+[ "$_env_NAT46_CTRL" != __UNSET__ ] && NAT46_CTRL=$_env_NAT46_CTRL
+
+MAPDEV=${MAPDEV:-map-wan6_4}
+UNDERLAY=${UNDERLAY:-eth1.101}
+MAP_IF=${MAP_IF:-wan6_4}
+CTRL=${NAT46_CTRL:-/proc/net/nat46/control}
+
+log() {
+	if command -v logger >/dev/null 2>&1; then
+		logger -t "$TAG" "$1" 2>/dev/null || echo "$TAG: $1" >&2
+	else
+		echo "$TAG: $1" >&2
+	fi
+}
+
+valid_name() { # no path separators / whitespace / glob chars in device names
+	case "$1" in
+		''|*[!A-Za-z0-9_.:-]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+valid_name "$MAPDEV"  || { log "ERROR invalid MAPDEV='$MAPDEV'"; exit 1; }
+valid_name "$UNDERLAY" || { log "ERROR invalid UNDERLAY='$UNDERLAY'"; exit 1; }
+valid_name "$MAP_IF"  || { log "ERROR invalid MAP_IF='$MAP_IF'"; exit 1; }
+
+case "${ACTION:-}" in
+	ifup|add|change|up|ifdown|remove|down) ;;
+	*) exit 0 ;;
+esac
+
+# Exact match only (no substring matching): the logical interface is MAP_IF
+# and/or the L3 device is MAPDEV.
+if [ "${INTERFACE:-}" != "$MAP_IF" ] && [ "${DEVICE:-}" != "$MAPDEV" ]; then
+	exit 0
+fi
+
+if [ ! -e "$CTRL" ]; then
+	log "WARNING $CTRL missing (nat46 module not loaded?), ACTION=$ACTION INTERFACE=${INTERFACE:-} DEVICE=${DEVICE:-}: nothing done"
+	exit 0
+fi
+
+write_ctrl() { # $1 = command line; returns the write's exit code
+	printf '%s\n' "$1" > "$CTRL" 2>/dev/null
+}
+
+case "${ACTION:-}" in
+	ifdown|remove|down)
+		if write_ctrl "nowan $MAPDEV"; then
+			log "unbind $MAPDEV (ACTION=$ACTION)"
+			exit 0
+		fi
+		log "ERROR unbind $MAPDEV failed writing to $CTRL (ACTION=$ACTION)"
+		exit 1
+		;;
+	*)
+		# netifd creates the MAP device during ifup; wait briefly for it.
+		i=0
+		while [ "$i" -lt 5 ] && [ ! -e "/sys/class/net/$MAPDEV" ]; do
+			sleep 1; i=$((i + 1))
+		done
+		if [ ! -e "/sys/class/net/$MAPDEV" ]; then
+			log "ERROR device $MAPDEV not present after ~5s, not binding (ACTION=$ACTION)"
+			exit 1
+		fi
+		if [ ! -e "/sys/class/net/$UNDERLAY" ]; then
+			log "ERROR underlay device $UNDERLAY not present, not binding $MAPDEV (ACTION=$ACTION)"
+			exit 1
+		fi
+		# Idempotent rebind: drop any old binding, then set the new one.
+		# nowan failing when nothing is bound is expected, hence only a warning.
+		write_ctrl "nowan $MAPDEV" || log "WARNING pre-bind nowan $MAPDEV failed (may be unbound already, ACTION=$ACTION)"
+		if write_ctrl "wan $MAPDEV $UNDERLAY"; then
+			log "bind $MAPDEV <- $UNDERLAY (ACTION=$ACTION)"
+			exit 0
+		fi
+		log "ERROR bind $MAPDEV <- $UNDERLAY failed writing to $CTRL (ACTION=$ACTION)"
+		exit 1
+		;;
+esac

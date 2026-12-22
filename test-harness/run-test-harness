@@ -1,86 +1,235 @@
 #!/bin/bash
-set -eux
+# KVM test harness for nat46.ko.
+#
+# Layout / 9p notes (verified against myinit v0.0.10, see README.md):
+#  * myinit auto-mounts the 9p tag "host-code" at /mnt/host, then looks
+#    for /mnt/host/test-harness/startup.run, falling back to /startup.run
+#    in the initrd. We share only this test-harness/ directory as
+#    "host-code", so /mnt/host/test-harness/startup.run does NOT exist;
+#    instead this script copies startup.run and autoexec.run into the
+#    initrd root, where the /startup.run (and /autoexec.run) fallback
+#    finds them. Their internal paths (/mnt/host/tests/...) therefore
+#    refer to this shared directory.
+#  * The main share is read-only (readonly=on). Captured packets are
+#    written through a second, separate 9p share "host-capture" that
+#    exposes only test-data/captured/ and is mounted over that path by
+#    startup.run (myinit's mount example uses exactly this syntax).
+#    The guest therefore cannot rewrite the scripts/expected files the
+#    host compares against. As defence in depth the host also hashes
+#    those files before the VM run and re-verifies them afterwards,
+#    before running bin/check-test-result.
+#  * The "downloaded" myinit binary is verified against a pinned
+#    SHA-256 and fails closed on mismatch. MYINIT_ALLOW_UNVERIFIED=1
+#    is an explicit, dangerous opt-out for a locally built myinit.
+#  * No sudo: the kernel image must already be readable, or set
+#    KERNEL_FILE. ./my-kernel is refreshed from KERNEL_FILE on every
+#    run (never silently reused stale).
+#  * The kernel/modules default to the *host* running kernel
+#    ($(uname -r) under /boot and /lib/modules), NOT the 6.12.112
+#    deployment target. In CI that is the runner kernel. Override
+#    with KERNEL_FILE / KERNEL_MODULE_PATH to pin another kernel.
+#    Compressed modules (.ko.xz/.ko.zst/.ko.gz) are decompressed into
+#    plain .ko files in the initrd.
+set -euo pipefail
 
-# latest tag for https://github.com/ayourtch/nat46-kvm-test-harness/
-MYINIT_VERSION="v0.0.10"
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd)
+cd "$SCRIPT_DIR"
 
-find_kernel_and_modules() {
-    local kernel_version=$(uname -r)
-    
-    # Potential kernel paths
-    local potential_kernel_paths=(
-        "/boot/vmlinuz-${kernel_version}"
-        "/boot/vmlinux-${kernel_version}"
-        "/boot/linux-${kernel_version}"
-    )
+# myinit: https://github.com/ayourtch/nat46-kvm-test-harness/releases
+MYINIT_VERSION="${MYINIT_VERSION:-v0.0.10}"
+MYINIT_URL="${MYINIT_URL:-https://github.com/ayourtch/nat46-kvm-test-harness/releases/download/${MYINIT_VERSION}/myinit}"
+# SHA-256 of the v0.0.10 release asset (verified 2026-12-19 by
+# downloading the asset -- not executing -- and hashing it).
+MYINIT_SHA256="${MYINIT_SHA256:-d79578710c94f4fc9c6a5f52a2d6380ec03a0221b810e1f75bc3902f5ac1991a}"
+HARNESS_TIMEOUT="${HARNESS_TIMEOUT:-900}"   # seconds; 0 = explicitly no timeout
+ALLOW_TCG="${ALLOW_TCG:-0}"                  # 1 = allow software emulation
 
-    # Potential module path locations
-    local potential_module_paths=(
-        "/lib/modules/${kernel_version}"
-        "/usr/lib/modules/${kernel_version}"
-        "/usr/local/lib/modules/${kernel_version}"
-    )
+die() { echo "run-test-harness: ERROR: $*" >&2; exit 1; }
 
-    local kernel_file=""
-    for path in "${potential_kernel_paths[@]}"; do
-        if [ -f "$path" ]; then
-            kernel_file="$path"
-            break
+for cmd in cpio gzip find; do
+    command -v "$cmd" >/dev/null 2>&1 || die "required command not found: $cmd"
+done
+command -v sha256sum >/dev/null 2>&1 || die "required command not found: sha256sum"
+command -v jq >/dev/null 2>&1 || die "required command not found: jq (needed by bin/check-test-result)"
+if [ "$HARNESS_TIMEOUT" != "0" ]; then
+    command -v timeout >/dev/null 2>&1 || \
+        die "HARNESS_TIMEOUT=$HARNESS_TIMEOUT but 'timeout' (coreutils) is not installed; install it or set HARNESS_TIMEOUT=0 to run without a timeout"
+fi
+
+# --- test set must match startup.run *before* paying for a VM run -------
+# Coupling: tests are executed by the `run /mnt/host/tests/<name>/test.run`
+# lines in startup.run, while the host-side comparison iterates
+# tests/*/test.run. If they disagree the VM run would produce no (or
+# extra) captured files, so fail fast here instead.
+shopt -s nullglob
+test_runfiles=(tests/*/test.run)
+[ ${#test_runfiles[@]} -gt 0 ] || die "no tests found under tests/*/test.run"
+tests_on_disk=$(for f in "${test_runfiles[@]}"; do basename -- "$(dirname -- "$f")"; done | sort)
+tests_in_startup=$(sed -n 's|^run /mnt/host/tests/\([^/]*\)/test.run.*$|\1|p' startup.run | sort)
+if [ "$tests_on_disk" != "$tests_in_startup" ]; then
+    die "test set mismatch: tests/ contains [$tests_on_disk] but startup.run runs [$tests_in_startup]; add/remove the matching 'run /mnt/host/tests/<name>/test.run' line in startup.run"
+fi
+
+# --- emulator selection / KVM preflight (fail closed) ---------------------
+QEMU_BIN="${QEMU_BIN:-}"
+if [ -z "$QEMU_BIN" ]; then
+    if [ "$ALLOW_TCG" = "1" ]; then
+        # Prefer the plain binary under TCG: a `kvm` wrapper may force
+        # -enable-kvm and conflict with -accel tcg.
+        if command -v qemu-system-x86_64 >/dev/null 2>&1; then
+            QEMU_BIN=qemu-system-x86_64
+        elif command -v kvm >/dev/null 2>&1; then
+            QEMU_BIN=kvm
+        else
+            die "no emulator found (install qemu-system-x86 / qemu-kvm, or set QEMU_BIN)"
         fi
-    done
-
-    local module_path=""
-    for path in "${potential_module_paths[@]}"; do
-        if [ -d "$path" ]; then
-            module_path="$path"
-            break
-        fi
-    done
-
-    if [ -z "$kernel_file" ]; then
-        echo "Error: Could not find kernel file for version ${kernel_version}" >&2
-        return 1
+    elif command -v kvm >/dev/null 2>&1; then
+        QEMU_BIN=kvm
+    elif command -v qemu-system-x86_64 >/dev/null 2>&1; then
+        QEMU_BIN=qemu-system-x86_64
+    else
+        die "no emulator found (install qemu-system-x86 / qemu-kvm, or set QEMU_BIN)"
     fi
+fi
+command -v "$QEMU_BIN" >/dev/null 2>&1 || die "QEMU_BIN=$QEMU_BIN is not executable"
 
-    if [ -z "$module_path" ]; then
-        echo "Error: Could not find module directory for version ${kernel_version}" >&2
-        return 1
+ACCEL_ARGS=(-accel kvm)
+if [ "$ALLOW_TCG" != "1" ]; then
+    [ -e /dev/kvm ] || die "/dev/kvm missing; install/enable KVM or set ALLOW_TCG=1 to use slow emulation"
+    [ -r /dev/kvm ] && [ -w /dev/kvm ] || die "/dev/kvm not readable+writable by this user (check group/permissions); or set ALLOW_TCG=1"
+else
+    ACCEL_ARGS=(-accel tcg)
+    echo "run-test-harness: WARNING: ALLOW_TCG=1, using software emulation" >&2
+fi
+
+# --- kernel + modules (host kernel by default; see header note) ----------
+kernel_version=$(uname -r)
+KERNEL_FILE="${KERNEL_FILE:-}"
+KERNEL_FILE_FROM_ENV=0
+[ -n "$KERNEL_FILE" ] && KERNEL_FILE_FROM_ENV=1
+if [ -z "$KERNEL_FILE" ]; then
+    for p in "/boot/vmlinuz-${kernel_version}" "/boot/vmlinux-${kernel_version}" "/boot/linux-${kernel_version}"; do
+        if [ -f "$p" ]; then KERNEL_FILE=$p; break; fi
+    done
+fi
+[ -n "$KERNEL_FILE" ] && [ -f "$KERNEL_FILE" ] || \
+    die "kernel image for ${kernel_version} not found (set KERNEL_FILE; searched /boot/vmlinuz-${kernel_version} etc.)"
+[ -r "$KERNEL_FILE" ] || die "kernel image $KERNEL_FILE is not readable (no sudo fallback; chmod/copy it or set KERNEL_FILE)"
+
+KERNEL_MODULE_PATH="${KERNEL_MODULE_PATH:-}"
+if [ -z "$KERNEL_MODULE_PATH" ]; then
+    for p in "/lib/modules/${kernel_version}" "/usr/lib/modules/${kernel_version}" "/usr/local/lib/modules/${kernel_version}"; do
+        if [ -d "$p" ]; then KERNEL_MODULE_PATH=$p; break; fi
+    done
+fi
+[ -n "$KERNEL_MODULE_PATH" ] && [ -d "$KERNEL_MODULE_PATH" ] || \
+    die "module directory for ${kernel_version} not found (set KERNEL_MODULE_PATH)"
+echo "run-test-harness: kernel=$KERNEL_FILE version=$(uname -r) modules=$KERNEL_MODULE_PATH (from_env=$KERNEL_FILE_FROM_ENV)"
+echo "run-test-harness: NOTE host kernel, not necessarily the 6.12.112 deployment target"
+
+# --- myinit download + pinned-hash verification (fail closed) ------------
+verify_myinit() {
+    if [ "${MYINIT_ALLOW_UNVERIFIED:-0}" = "1" ]; then
+        echo "run-test-harness: WARNING: MYINIT_ALLOW_UNVERIFIED=1, skipping myinit integrity check" >&2
+        return 0
     fi
-
-    # Export environment variables
-    export KERNEL_FILE="$kernel_file"
-    export KERNEL_MODULE_PATH="$module_path"
-
-    # Print out for verification
-    echo "Kernel File: $KERNEL_FILE"
-    echo "Kernel Module Path: $KERNEL_MODULE_PATH"
+    [ -n "$MYINIT_SHA256" ] || die "MYINIT_SHA256 is empty; refusing unverified myinit (set the hash, pin a version, or explicitly use MYINIT_ALLOW_UNVERIFIED=1 for a local build)"
+    echo "$MYINIT_SHA256  myinit" | sha256sum -c - >/dev/null || \
+        die "myinit SHA-256 mismatch (expected $MYINIT_SHA256); refusing to run it. Re-download or set MYINIT_SHA256/MYINIT_VERSION consistently."
 }
+if [ ! -e myinit ]; then
+    if command -v curl >/dev/null 2>&1; then
+        curl -fL --retry 3 -o myinit.tmp "$MYINIT_URL" || die "download failed: $MYINIT_URL"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -O myinit.tmp "$MYINIT_URL" || die "download failed: $MYINIT_URL"
+    else
+        die "myinit missing and neither curl nor wget available to download it"
+    fi
+    mv myinit.tmp myinit
+fi
+verify_myinit
+chmod +x myinit
 
-find_kernel_and_modules
+# --- initrd staging (fail closed on any missing module) -------------------
+INITRD_DIR="$SCRIPT_DIR/initrd"
+case "$INITRD_DIR" in
+    "$SCRIPT_DIR"/initrd) : ;;
+    *) die "refusing to rm unexpected path: $INITRD_DIR" ;;
+esac
 
-# download myinit - if doing local tests, feel free to make a symlink
-[ -e myinit ] || (wget https://github.com/ayourtch/nat46-kvm-test-harness/releases/download/${MYINIT_VERSION}/myinit && chmod +x myinit)
+# Integrity manifest for guest-tamper evidence: files the host executes or
+# compares after the VM run. Hashed before, verified after (see below).
+MANIFEST=$(mktemp)
+trap 'rm -rf -- "$INITRD_DIR"; rm -f -- "$MANIFEST"' EXIT
+{
+    sha256sum -- run-test-harness startup.run autoexec.run bin/check-test-result
+    sha256sum -- tests/*/test.run tests/*/inject*.jsonl test-data/expected/*.jsonl
+} > "$MANIFEST" || die "cannot hash protected harness files"
 
-# build the initrd
-rm -rf initrd && mkdir initrd
-find ${KERNEL_MODULE_PATH} -name "netfs.ko*" -exec cp {} initrd/ \;
-find ${KERNEL_MODULE_PATH} -name "9pnet.ko*" -exec cp {} initrd/ \;
-find ${KERNEL_MODULE_PATH} -name "9pnet_virtio.ko*" -exec cp {} initrd/ \;
-find ${KERNEL_MODULE_PATH} -name "9p.ko*" -exec cp {} initrd/ \;
-find ${KERNEL_MODULE_PATH} -name "nf_defrag_ipv6.ko*" -exec cp {} initrd/ \;
+rm -rf -- "$INITRD_DIR" && mkdir -p "$INITRD_DIR"
 
-# copy the nat46 module from the repo
-find .. -name nat46.ko -exec cp {} initrd/ \;
+copy_required_module() {  # copy_required_module <base-name>  e.g. 9pnet_virtio
+    local base=$1 src=""
+    # Prefer an uncompressed .ko, then decompress .ko.xz/.ko.zst/.ko.gz so
+    # the guest always sees plain "<base>.ko" (startup.run insmods by name).
+    src=$(find "$KERNEL_MODULE_PATH" -name "${base}.ko" -print -quit)
+    if [ -n "$src" ]; then
+        cp -- "$src" "$INITRD_DIR/${base}.ko"
+        return 0
+    fi
+    src=$(find "$KERNEL_MODULE_PATH" -name "${base}.ko.xz" -print -quit)
+    if [ -n "$src" ]; then
+        command -v xz >/dev/null 2>&1 || die "$src found but 'xz' is not installed to decompress ${base}.ko.xz"
+        xz -dc -- "$src" > "$INITRD_DIR/${base}.ko" || die "failed to decompress $src"
+        return 0
+    fi
+    src=$(find "$KERNEL_MODULE_PATH" -name "${base}.ko.zst" -print -quit)
+    if [ -n "$src" ]; then
+        command -v zstd >/dev/null 2>&1 || die "$src found but 'zstd' is not installed to decompress ${base}.ko.zst"
+        zstd -dc -q -- "$src" > "$INITRD_DIR/${base}.ko" || die "failed to decompress $src"
+        return 0
+    fi
+    src=$(find "$KERNEL_MODULE_PATH" -name "${base}.ko.gz" -print -quit)
+    if [ -n "$src" ]; then
+        gzip -dc -- "$src" > "$INITRD_DIR/${base}.ko" || die "failed to decompress $src"
+        return 0
+    fi
+    die "required kernel module ${base}.ko not found (also tried .ko.xz/.ko.zst/.ko.gz) under $KERNEL_MODULE_PATH"
+}
+for m in netfs 9pnet 9pnet_virtio 9p nf_defrag_ipv6; do
+    copy_required_module "$m"
+done
+# nat46.ko: only the just-built module in this repo, never `find ..`.
+NAT46_KO="$REPO_ROOT/nat46/modules/nat46.ko"
+[ -f "$NAT46_KO" ] || die "nat46.ko not found at $NAT46_KO (build the module first: make -C nat46/modules)"
+cp -- "$NAT46_KO" "$INITRD_DIR/"
 
-cp myinit initrd/init
-( cd initrd/ && find . | cpio -o -H newc ) | gzip > initrd.gz
+cp -- myinit "$INITRD_DIR/init"
+# myinit fallback paths /startup.run and /autoexec.run (see header note):
+# the shared directory is mounted at /mnt/host, so myinit's primary
+# /mnt/host/test-harness/startup.run does not exist; the initrd copies do.
+cp -- startup.run autoexec.run "$INITRD_DIR/"
+( cd "$INITRD_DIR" && find . | cpio -o -H newc ) | gzip > "$SCRIPT_DIR/initrd.gz"
 
-export HOST_SRC_PATH=$(git rev-parse --show-toplevel)
+# Refresh ./my-kernel from KERNEL_FILE every run (no stale reuse), unless
+# KERNEL_FILE *is* ./my-kernel (pre-placed by the user).
+if [ "$KERNEL_FILE" -ef my-kernel ] 2>/dev/null; then
+    echo "run-test-harness: using pre-placed ./my-kernel (KERNEL_FILE=$KERNEL_FILE)"
+else
+    cp -- "$KERNEL_FILE" my-kernel || die "cannot copy $KERNEL_FILE to ./my-kernel (not readable? no sudo fallback by design)"
+    chmod 644 my-kernel
+fi
 
-[ -f my-kernel ] || (sudo cp ${KERNEL_FILE} my-kernel && sudo chmod 644 my-kernel)
-
-kvm -kernel my-kernel \
-  -initrd initrd.gz \
+# --- run the VM ------------------------------------------------------------
+mkdir -p test-data/captured
+# Shares: fs1 "host-code" = this directory, READ-ONLY (guest: /mnt/host);
+#         fs2 "host-capture" = test-data/captured/ only, writable, mounted
+#         by startup.run over /mnt/host/test-data/captured.
+# (A bare `-s` was dropped: in QEMU that is the gdb-stub shortcut.)
+QEMU_CMD=("$QEMU_BIN" -kernel my-kernel
+  -initrd initrd.gz
+  "${ACCEL_ARGS[@]}"
   -net nic,model=virtio,macaddr=52:54:00:12:34:56 \
   -net user,hostfwd=tcp:127.0.0.1:4444-:22 \
   -append 'console=hvc0' \
@@ -89,17 +238,31 @@ kvm -kernel my-kernel \
   -device virtconsole,chardev=stdio \
   -mon chardev=stdio \
   -display none \
-  -fsdev local,id=fs1,path=${HOST_SRC_PATH},security_model=none \
-  -s \
-  -device virtio-9p-pci,fsdev=fs1,mount_tag=host-code
+  -fsdev local,id=fs1,path="$SCRIPT_DIR",security_model=none,readonly=on \
+  -device virtio-9p-pci,fsdev=fs1,mount_tag=host-code \
+  -fsdev local,id=fs2,path="$SCRIPT_DIR/test-data/captured",security_model=none \
+  -device virtio-9p-pci,fsdev=fs2,mount_tag=host-capture)
 
+echo "run-test-harness: starting VM (timeout=${HARNESS_TIMEOUT}s, accel=${ACCEL_ARGS[*]})"
+if [ "$HARNESS_TIMEOUT" != "0" ]; then
+    timeout -k 10s "$HARNESS_TIMEOUT" "${QEMU_CMD[@]}" || \
+        die "VM exited non-zero or timed out after ${HARNESS_TIMEOUT}s (set HARNESS_TIMEOUT=0 to disable)"
+else
+    echo "run-test-harness: WARNING: HARNESS_TIMEOUT=0, VM run has no timeout" >&2
+    "${QEMU_CMD[@]}" || die "VM exited non-zero"
+fi
 
-# collect the test names
-cd tests
-ALL_TESTS=$(ls)
-cd ..
+# --- guest must not have tampered with host-executed/compared files -------
+if ! sha256sum -c -- "$MANIFEST" >/dev/null; then
+    die "integrity check FAILED: harness files changed during the VM run (guest tampering or concurrent edit); refusing to run bin/check-test-result"
+fi
 
-# verify that all the tests are matching the expectations
-for t in $ALL_TESTS; do
-  bin/check-test-result $t
+# --- compare captured vs expected ------------------------------------------
+for runfile in "${test_runfiles[@]}"; do
+    t=$(basename -- "$(dirname -- "$runfile")")
+    [ -f "test-data/expected/${t}.jsonl" ] || die "missing expected file test-data/expected/${t}.jsonl for test $t"
+    [ -f "test-data/captured/${t}.jsonl" ] || die "missing captured file test-data/captured/${t}.jsonl for test $t (VM run produced none?)"
+    echo "run-test-harness: checking $t"
+    bin/check-test-result "$t"
 done
+echo "run-test-harness: ALL TESTS PASSED"

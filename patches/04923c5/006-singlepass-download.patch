@@ -1,0 +1,693 @@
+diff --git a/nat46/modules/nat46-core.c b/nat46/modules/nat46-core.c
+index 6aedc91..4c11d02 100644
+--- a/nat46/modules/nat46-core.c
++++ b/nat46/modules/nat46-core.c
+@@ -17,6 +17,9 @@
+  */
+ 
+ #include <linux/version.h>
++#include <linux/if_packet.h>
++#include <linux/if_vlan.h>
++#include <net/dst.h>
+ #include <net/route.h>
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(4,19,0)
+ #include <net/ipv6.h>
+@@ -2140,6 +2143,247 @@ out:
+   rcu_read_unlock();
+   return err;
+ }
++
++/*
++ * Single-pass download fastpath (experimental prototype, see DESIGN.md).
++ *
++ * Called from the NF_INET_PRE_ROUTING IPv6 hook registered at priority
++ * NF_IP6_PRI_CONNTRACK-50 (-250) in nat46-module.c: after the IPv6
++ * defrag hook (NF_IP6_PRI_CONNTRACK_DEFRAG, -400, verified in upstream
++ * net/ipv6/netfilter/nf_defrag_ipv6_hooks.c) and after raw (-300),
++ * before conntrack (-200). Fragments therefore arrive reassembled,
++ * exactly as they do today at routing time.
++ *
++ * The packet is translated v6->v4 in place (same conversion as the
++ * P3 path in nat46_ipv6_input() above, but without its GSO/fragment/
++ * ICMP generality) and reinjected with netif_receive_skb() on the
++ * nat46 device, so it enters the one remaining IPv4 giro
++ * (PREROUTING conntrack/DNAT -> routing -> FORWARD -> LAN) with
++ * skb->dev == nat46dev and skb->protocol == ETH_P_IP, exactly as it
++ * does today after netif_rx() from nat46_netdev_xmit().
++ *
++ * No re-entry into this hook is possible from the reinjection: the
++ * hook is registered only for NFPROTO_IPV6, the reinjected skb is
++ * ETH_P_IP on nat46dev (whose ifindex differs from the bound WAN
++ * underlay checked by the caller), and this function additionally
++ * refuses skb->dev == nat46dev. The caller also rejects a binding
++ * whose underlay is the nat46 device itself.
++ *
++ * Strict scope: only plain TCP/UDP, not fragmented, not GSO (plain
++ * or fraglist), not shared/cloned, not encapsulated, unicast host
++ * traffic whose src AND dst translate under this instance's rules
++ * (the MAP-domain match). Anything else returns 0 with the skb
++ * semantically untouched (pskb_may_pull() linearisation aside) and
++ * the caller NF_ACCEPTs, so the stock path (route to the nat46
++ * netdev -> nat46_ipv6_input()) handles it byte-identically:
++ * ICMP errors with inner packets, residual fragments, extension
++ * headers/ESP, GRO/GSO superpackets, native IPv6, traffic for
++ * the router, multicast, hairpin oddities.
++ *
++ * Checksum contract (mirrors the per-segment branches of
++ * nat46_ipv6_input() in this tree):
++ *  - CHECKSUM_PARTIAL: the field holds a seed (~pseudoheader), not
++ *    a complete checksum, so the incremental helpers must NOT be
++ *    applied to it. The seed is validated first (csum_offset at
++ *    the L4 check field, csum_start exactly at the plain L4
++ *    header, whole L4 header linear); any mismatch returns 0
++ *    before the commit point. A valid seed is replaced from
++ *    scratch with the IPv4 seed ~csum_tcpudp_magic() and
++ *    ip_summed/csum_start/csum_offset are re-stamped for the
++ *    IPv4 layout after the header pull.
++ *  - otherwise (NONE/COMPLETE/UNNECESSARY): the field holds a
++ *    complete checksum and is transformed incrementally exactly
++ *    as P1/P3 do. After translation ip_summed is forced to
++ *    CHECKSUM_NONE and skb->csum is cleared: an UNNECESSARY claim
++ *    from the WAN driver/GRO referred to validation of the *v6*
++ *    checksum and a COMPLETE skb->csum was computed over the v6
++ *    layout, so neither claim survives translation. Forwarded
++ *    packets pay nothing for this (the v4 forward path does not
++ *    validate L4 checksums); locally delivered packets are
++ *    revalidated by the v4 stack. This is stricter than the
++ *    stock path, which propagates ip_summed unchanged.
++ *
++ * Returns 1 when the skb was consumed by netif_receive_skb()
++ * (caller must return NF_STOLEN), 0 when not handled (caller
++ * must NF_ACCEPT).
++ */
++int nat46_v6_fastpath(struct sk_buff *skb, struct net_device *nat46dev)
++{
++  nat46_instance_t *nat46;
++  struct ipv6hdr *ip6h;
++  struct ipv6hdr v6hdr_saved;
++  struct iphdr *iph;
++  __u32 v4saddr, v4daddr;
++  u16 proto;
++  u16 l3_payload_len;
++  u16 l4_hdrlen;
++  int partial;
++  int csum_off;
++  int ret = 0;
++
++  if (!nat46dev)
++    return 0;
++
++  rcu_read_lock();
++  nat46 = nat46_get_instance_rcu(nat46dev);
++  if (!nat46)
++    goto out;
++
++  /* Anti-loop belt (see header comment) plus the strict scope:
++   * cloned/shared skbs are rewritten only on a copy by the stock
++   * path; packet-list, GSO superpackets (no GSO translation here;
++   * the stock xmit path segments or passes them through), fraglist
++   * GRO, non-host traffic, skbs still carrying an 802.1Q tag
++   * (already consumed by vlan_do_receive before PRE_ROUTING),
++   * encapsulated/remote-csum/nested-checksum skbs and skbs that
++   * already carry a dst all take the stock path. */
++  if (unlikely(skb_shared(skb) || skb_cloned(skb) || skb->next ||
++               skb_is_gso(skb) || skb_has_frag_list(skb) ||
++               skb->pkt_type != PACKET_HOST ||
++               skb_vlan_tag_present(skb) ||
++               skb->protocol != htons(ETH_P_IPV6) ||
++               skb->dev == nat46dev ||
++               skb->encapsulation || skb->remcsum_offload ||
++               skb->csum_not_inet || skb->csum_level ||
++               skb_dst(skb) ||
++               skb->len < (int)sizeof(struct ipv6hdr)))
++    goto out;
++
++  if (!pskb_may_pull(skb, sizeof(struct ipv6hdr)))
++    goto out;
++  /* Defensive: at PRE_ROUTING the network header is the IPv6 header;
++   * reset it ourselves so ipv6_hdr() does not depend on the caller path. */
++  skb_reset_network_header(skb);
++  ip6h = ipv6_hdr(skb);
++
++  if (ip6_input_not_interested(nat46, ip6h, skb))
++    goto out;
++
++  proto = ip6h->nexthdr;
++  /* Only plain TCP/UDP: fragments (44, residual), ICMPv6 errors and
++   * echo, extension headers, ESP/AH/GRE... stay on the stock path. */
++  if (proto != NEXTHDR_TCP && proto != NEXTHDR_UDP)
++    goto out;
++  l4_hdrlen = (proto == NEXTHDR_TCP) ? sizeof(struct tcphdr)
++                                      : sizeof(struct udphdr);
++
++  if ((ipv6_addr_type(&ip6h->saddr) & (IPV6_ADDR_LINKLOCAL | IPV6_ADDR_MULTICAST)) ||
++      (ipv6_addr_type(&ip6h->daddr) & (IPV6_ADDR_LINKLOCAL | IPV6_ADDR_MULTICAST)))
++    goto out;
++
++  l3_payload_len = ntohs(ip6h->payload_len);
++  /* IPv4 tot_len is 16 bit: refuse anything that would wrap; the
++   * L4 header must fit inside the declared payload (the stock
++   * per-protocol branches check the same bounds). */
++  if (l3_payload_len > 65515 || l3_payload_len < l4_hdrlen)
++    goto out;
++
++  if (!pskb_may_pull(skb, sizeof(struct ipv6hdr) + l4_hdrlen))
++    goto out;
++  ip6h = ipv6_hdr(skb); /* pskb_may_pull() may have reallocated the head */
++
++  /* CHECKSUM_PARTIAL seed validation (see header comment). Done
++   * before the commit point: any mismatch falls back untouched. */
++  partial = (skb->ip_summed == CHECKSUM_PARTIAL);
++  if (partial) {
++    if (skb->csum_offset != ((proto == NEXTHDR_TCP)
++                                 ? (u16)offsetof(struct tcphdr, check)
++                                 : (u16)offsetof(struct udphdr, check)))
++      goto out;
++    csum_off = skb_checksum_start_offset(skb);
++    if (csum_off != skb_network_offset(skb) + (int)sizeof(struct ipv6hdr))
++      goto out;
++    if (csum_off + l4_hdrlen > (int)skb_headlen(skb))
++      goto out;
++  }
++
++  /* The MAP-domain match: dst via the local rule, src via the remote
++   * rule. Read-only on the skb; no match -> stock path (native IPv6,
++   * router-local traffic, wrong pair group). */
++  if (!pairs_xlate_v6_to_v4_outer(nat46, ip6h, proto, &v4saddr, &v4daddr))
++    goto out;
++
++  /* ---- commit point: non-cloned verified, head pulled, nothing below
++   * can fail. Same L4 checksum update as the P3 stock path, with
++   * the CHECKSUM_PARTIAL seed case handled as in nat46_ipv6_input(). ---- */
++  if (proto == NEXTHDR_TCP) {
++    struct tcphdr *th = add_offset(ip6h, sizeof(struct ipv6hdr));
++    if (partial) {
++      th->check = ~csum_tcpudp_magic(v4saddr, v4daddr,
++                                     l3_payload_len, IPPROTO_TCP, 0);
++    } else {
++      u16 sum1 = csum_ipv6_unmagic(nat46, &ip6h->saddr, &ip6h->daddr,
++                                   l3_payload_len, NEXTHDR_TCP, th->check);
++      th->check = csum_tcpudp_remagic(v4saddr, v4daddr, l3_payload_len,
++                                      NEXTHDR_TCP, sum1);
++    }
++  } else {
++    struct udphdr *udp = add_offset(ip6h, sizeof(struct ipv6hdr));
++    if (partial) {
++      udp->check = ~csum_tcpudp_magic(v4saddr, v4daddr,
++                                      l3_payload_len, IPPROTO_UDP, 0);
++    } else if (!((udp->check == 0) && zero_csum_pass)) {
++      u16 sum1 = csum_ipv6_unmagic(nat46, &ip6h->saddr, &ip6h->daddr,
++                                   l3_payload_len, NEXTHDR_UDP, udp->check);
++      udp->check = csum_tcpudp_remagic(v4saddr, v4daddr, l3_payload_len,
++                                       NEXTHDR_UDP, sum1);
++    }
++  }
++
++  memset(IPCB(skb), 0, sizeof(struct inet_skb_parm));
++  nf_reset_ct(skb);
++  skb_dst_drop(skb);
++  v6hdr_saved = *ip6h;
++
++  /* Non-fragmented, non-ICMP: header shrinks 40 -> 20, no tail trim. */
++  skb_pull(skb, IPV6V4HDRDELTA);
++  skb_reset_network_header(skb);
++  skb_set_transport_header(skb, IPV4HDRSIZE);
++
++  iph = ip_hdr(skb);
++  fill_v4hdr_from_v6hdr(iph, &v6hdr_saved, v4saddr, v4daddr,
++                        get_next_ip_id(), htons(IP_DF), proto,
++                        l3_payload_len);
++  skb->protocol = htons(ETH_P_IP);
++  /* fw4 zone matching (iifname "map-wan6_4") must see the nat46 device,
++   * exactly as after netif_rx() in the stock path. */
++  skb->dev = nat46dev;
++
++  /* Re-stamp the checksum state for the IPv4 layout (see header). */
++  if (partial) {
++    skb->ip_summed = CHECKSUM_PARTIAL;
++    skb->csum_start = skb_transport_header(skb) - skb->head;
++    skb->csum_offset = (proto == NEXTHDR_TCP)
++                           ? offsetof(struct tcphdr, check)
++                           : offsetof(struct udphdr, check);
++  } else {
++    skb->ip_summed = CHECKSUM_NONE;
++    skb->csum = 0;
++  }
++
++  nat46_netdev_count_xmit(skb, nat46dev);
++  /* Reinjection. ip_rcv()/ip6_rcv() are not exported in 6.12
++   * (verified in Module.symvers); netif_receive_skb() is
++   * EXPORT_SYMBOL. It is documented for softirq context with
++   * interrupts enabled, which is where PRE_ROUTING hooks run on
++   * the RX path. Normally it processes the packet synchronously
++   * on this CPU (no RPS queue configured -> rps branch in
++   * netif_receive_skb_internal() is not taken); if RPS is ever
++   * enabled it instead enqueues to the backlog -- ownership is
++   * transferred either way, so NF_STOLEN stays correct. The RCU
++   * sections are nested (this function's lock inside the
++   * caller's, nf_hook's and __netif_receive_skb_core's): legal
++   * for rcu_read_lock(), and the outermost section is what a
++   * concurrent nat46_netdev_destroy() synchronize_rcu()s
++   * against before freeing nat46dev. */
++  netif_receive_skb(skb);
++  ret = 1;
++
++out:
++  rcu_read_unlock();
++  return ret;
++}
++
+ static void ip6_update_csum(struct sk_buff * skb, struct ipv6hdr * ip6hdr, int do_atomic_frag,
+                             __be32 v4saddr, __be32 v4daddr)
+ {
+diff --git a/nat46/modules/nat46-core.h b/nat46/modules/nat46-core.h
+index 0e401a3..3eb8e01 100644
+--- a/nat46/modules/nat46-core.h
++++ b/nat46/modules/nat46-core.h
+@@ -70,6 +70,15 @@ typedef struct {
+ int nat46_ipv6_input(struct sk_buff *old_skb);
+ int nat46_ipv4_input(struct sk_buff *old_skb);
+ 
++/* Single-pass download fastpath (experimental prototype, see DESIGN.md):
++ * translate an IPv6 packet in place from a NF_INET_PRE_ROUTING hook and
++ * reinject it as IPv4 on @nat46dev via netif_receive_skb(). Returns 1 if
++ * the skb was consumed (the hook must then return NF_STOLEN), 0 if the
++ * packet was left untouched and the caller must NF_ACCEPT it so the stock
++ * path delivers it to nat46_ipv6_input() via the route to the nat46 dev.
++ * Caller must hold rcu_read_lock() (the instance is looked up under RCU). */
++int nat46_v6_fastpath(struct sk_buff *skb, struct net_device *nat46dev);
++
+ int nat46_set_ipair_config(nat46_instance_t *nat46, int ipair, char *buf, int count);
+ int nat46_set_config(nat46_instance_t *nat46, char *buf, int count);
+ 
+diff --git a/nat46/modules/nat46-module.c b/nat46/modules/nat46-module.c
+index f4720d4..b82b2a7 100644
+--- a/nat46/modules/nat46-module.c
++++ b/nat46/modules/nat46-module.c
+@@ -34,6 +34,12 @@
+ #include <linux/proc_fs.h>      // for the proc filesystem
+ #include <linux/seq_file.h>     // for sequence files
+ 
++#include <linux/netdevice.h>
++#include <linux/netfilter.h>
++#include <linux/netfilter_ipv6.h>
++#include <linux/rcupdate.h>
++#include <net/netfilter/ipv6/nf_defrag_ipv6.h>
++
+ #include <net/ip.h>
+ #include <net/tcp.h>
+ #include <net/udp.h>
+@@ -45,6 +51,7 @@
+ #include <net/netns/generic.h>
+ 
+ #include "nat46-core.h"
++#include "nat46-module.h"
+ #include "nat46-netdev.h"
+ 
+ #define NAT46_PROC_NAME	"nat46"
+@@ -72,10 +79,48 @@ module_param(ip_tos_ignore, int, 0);
+ MODULE_PARM_DESC(ip_tos_ignore, "ignore IPv4 TOS and set IPv6 traffic class to zero (default=0)");
+ 
+ static DEFINE_MUTEX(add_del_lock);
++/* Serializes fastpath binding replacement/removal against
++ * nat46_netdev_destroy() (which calls nat46_fastpath_unbind_dev()).
++ * Lock order: add_del_lock -> nat46_bind_lock -> nf_defrag_ipv6's
++ * defrag6_mutex (taken inside nf_defrag_ipv6_enable/disable()).
++ * The PRE_ROUTING hook itself never takes nat46_bind_lock; it only
++ * reads the binding under RCU, so the synchronize_rcu()s below
++ * cannot deadlock against a hook callback. */
++static DEFINE_MUTEX(nat46_bind_lock);
++
++/*
++ * Single-pass download fastpath (experimental prototype, see DESIGN.md):
++ * an IPv6 PRE_ROUTING hook that translates MAP-domain packets arriving
++ * on the configured WAN underlay in place (nat46_v6_fastpath) instead of
++ * routing them to the nat46 netdev first.
++ *
++ * Priority NF_IP6_PRI_CONNTRACK-50 (-250): after the defrag hook
++ * (NF_IP6_PRI_CONNTRACK_DEFRAG, -400 -- verified in upstream v6.12
++ * net/ipv6/netfilter/nf_defrag_ipv6_hooks.c, ipv6_defrag_ops[]:
++ * .priority = NF_IP6_PRI_CONNTRACK_DEFRAG for both the PRE_ROUTING
++ * and LOCAL_OUT ops; fragments arrive reassembled, exactly as they
++ * do today at routing time) and after the raw table
++ * (NF_IP6_PRI_RAW, -300; fw4 raw prerouting still applies), but
++ * before conntrack (NF_IP6_PRI_CONNTRACK, -200; handled packets
++ * never create a v6 conntrack entry - the v4 conntrack is created
++ * after reinjection).
++ */
++#define NAT46_V6_FASTPATH_PRIO (NF_IP6_PRI_CONNTRACK - 50)
++
++struct nat46_wan_bind {
++	int underlay_ifindex;		/* ifindex of the WAN underlay dev */
++	struct net_device *nat46dev;	/* raw pointer, RCU+unbind lifetime */
++	char nat46dev_name[IFNAMSIZ];
++	char underlay_name[IFNAMSIZ];
++};
+ 
+ struct nat46_nsdata {
+ 	struct proc_dir_entry *proc_entry;
+ 	struct proc_dir_entry *proc_parent;
++	struct nf_hook_ops fastpath_hook;
++	int fastpath_hook_registered;
++	int fastpath_defrag_on;
++	struct nat46_wan_bind __rcu *fastpath_bind;
+ };
+ 
+ static unsigned int nat46_netid;
+@@ -90,6 +135,190 @@ static struct net *nat46_get_net(void)
+ 	return task->nsproxy->net_ns;
+ }
+ 
++static unsigned int nat46_v6_pre_routing_hook(void *priv, struct sk_buff *skb,
++					       const struct nf_hook_state *state)
++{
++	struct nat46_nsdata *nsdata = priv;
++	struct nat46_wan_bind *bind;
++	unsigned int verdict = NF_ACCEPT;
++
++	rcu_read_lock();
++	bind = rcu_dereference(nsdata->fastpath_bind);
++	/* Anti-loop guards, defence in depth (see nat46_v6_fastpath):
++	 * this hook is NFPROTO_IPV6-only and the reinjected packet is
++	 * ETH_P_IP on the nat46 device, so it cannot re-enter here;
++	 * state->in must be the bound underlay (not the nat46dev) and
++	 * the skb must still be IPv6. */
++	if (bind && state->in && state->in != bind->nat46dev &&
++	    state->in->ifindex == bind->underlay_ifindex &&
++	    skb->protocol == htons(ETH_P_IPV6) &&
++	    nat46_v6_fastpath(skb, bind->nat46dev))
++		verdict = NF_STOLEN;
++	rcu_read_unlock();
++	return verdict;
++}
++
++/* Clear the binding (if any) on @nat46dev and stop the lazy defrag hook
++ * once it is gone. Caller must hold nat46_bind_lock. The
++ * synchronize_rcu() waits for any hook callback still reading the old
++ * binding (hook callbacks never take nat46_bind_lock, so this cannot
++ * deadlock). nf_defrag_ipv6_disable() only decrements the per-netns
++ * user count (upstream nf_defrag_ipv6_hooks.c): if conntrack IPv6
++ * also enabled defrag, the hook stays registered for it. */
++static void nat46_fastpath_unbind_locked(struct net *net,
++					 struct nat46_nsdata *nsdata,
++					 struct net_device *nat46dev)
++{
++	struct nat46_wan_bind *bind, *old = NULL;
++
++	bind = rcu_dereference_protected(nsdata->fastpath_bind,
++					 lockdep_is_held(&nat46_bind_lock));
++	if (bind && bind->nat46dev == nat46dev) {
++		rcu_assign_pointer(nsdata->fastpath_bind, NULL);
++		old = bind;
++		if (nsdata->fastpath_defrag_on) {
++			nf_defrag_ipv6_disable(net);
++			nsdata->fastpath_defrag_on = 0;
++		}
++	}
++	if (old) {
++		synchronize_rcu();
++		kfree(old);
++		printk(KERN_INFO "nat46: fastpath binding removed for %s\n",
++		       nat46dev->name);
++	}
++}
++
++void nat46_fastpath_unbind_dev(struct net *net, struct net_device *dev)
++{
++	struct nat46_nsdata *nsdata;
++
++	if (!net || !dev)
++		return;
++	nsdata = net_generic(net, nat46_netid);
++	mutex_lock(&nat46_bind_lock);
++	nat46_fastpath_unbind_locked(net, nsdata, dev);
++	mutex_unlock(&nat46_bind_lock);
++}
++
++/* Clear whatever binding exists in this netns (namespace teardown). */
++static void nat46_fastpath_unbind_all(struct net *net)
++{
++	struct nat46_nsdata *nsdata = net_generic(net, nat46_netid);
++	struct nat46_wan_bind *bind, *old = NULL;
++
++	mutex_lock(&nat46_bind_lock);
++	bind = rcu_dereference_protected(nsdata->fastpath_bind,
++					 lockdep_is_held(&nat46_bind_lock));
++	if (bind) {
++		rcu_assign_pointer(nsdata->fastpath_bind, NULL);
++		old = bind;
++	}
++	if (nsdata->fastpath_defrag_on) {
++		nf_defrag_ipv6_disable(net);
++		nsdata->fastpath_defrag_on = 0;
++	}
++	mutex_unlock(&nat46_bind_lock);
++	if (old) {
++		synchronize_rcu();
++		kfree(old);
++	}
++}
++
++static int nat46_fastpath_set_wan(struct net *net, char *nat46dev_name,
++				  char *wan_name)
++{
++	struct nat46_nsdata *nsdata = net_generic(net, nat46_netid);
++	struct nat46_wan_bind *bind, *old;
++	struct net_device *nat46dev = NULL, *wan = NULL;
++	int ret = -ENODEV;
++
++	bind = kzalloc(sizeof(*bind), GFP_KERNEL);
++	if (!bind)
++		return -ENOMEM;
++
++	/* References are held only to resolve the devices safely here;
++	 * the binding intentionally keeps no permanent dev_hold (that
++	 * would block free_netdev()). Lifetime is RCU + unbind-before-
++	 * destroy (see nat46_fastpath_unbind_dev). */
++	nat46dev = nat46_lookup_dev(net, nat46dev_name, 1);
++	wan = nat46_lookup_dev(net, wan_name, 0);
++	if (!nat46dev || !wan) {
++		printk(KERN_WARNING "nat46: wan binding needs an existing "
++		       "nat46 device and underlay (got '%s' / '%s')\n",
++		       nat46dev_name, wan_name);
++		goto put_devs;
++	}
++	if (wan == nat46dev) {
++		/* Self-binding would make the hook match its own
++		 * reinjection device: refuse it at config time. */
++		printk(KERN_WARNING "nat46: wan binding underlay '%s' is "
++		       "the nat46 device itself; refusing\n", wan_name);
++		ret = -EINVAL;
++		goto put_devs;
++	}
++
++	bind->underlay_ifindex = wan->ifindex;
++	bind->nat46dev = nat46dev;
++	snprintf(bind->nat46dev_name, sizeof(bind->nat46dev_name), "%s",
++		 nat46dev->name);
++	snprintf(bind->underlay_name, sizeof(bind->underlay_name), "%s",
++		 wan->name);
++
++	mutex_lock(&nat46_bind_lock);
++	old = rcu_dereference_protected(nsdata->fastpath_bind,
++					lockdep_is_held(&nat46_bind_lock));
++	rcu_assign_pointer(nsdata->fastpath_bind, bind);
++	if (!nsdata->fastpath_defrag_on) {
++		/* Lazy: fragments must be reassembled before our hook
++		 * (priority -250 > defrag -400) only while the fastpath
++		 * is bound; leave other netns behaviour untouched.
++		 * nf_defrag_ipv6_enable() is refcounted per netns
++		 * upstream; if conntrack IPv6 already enabled it, this
++		 * just bumps the count. */
++		if (nf_defrag_ipv6_enable(net) == 0)
++			nsdata->fastpath_defrag_on = 1;
++		else
++			printk(KERN_WARNING "nat46: nf_defrag_ipv6_enable "
++			       "failed; fragmented MAP traffic will use "
++			       "the stock per-fragment path\n");
++	}
++	mutex_unlock(&nat46_bind_lock);
++	if (old) {
++		synchronize_rcu();
++		kfree(old);
++	}
++	if (!nsdata->fastpath_hook_registered)
++		printk(KERN_WARNING "nat46: fastpath hook not registered in "
++		       "this netns; binding '%s' is inert\n", nat46dev_name);
++	printk(KERN_INFO "nat46: fastpath binding %s <- %s (ifindex %d)\n",
++	       nat46dev->name, wan->name, wan->ifindex);
++	ret = 0;
++
++put_devs:
++	if (wan)
++		dev_put(wan);
++	if (nat46dev)
++		dev_put(nat46dev);
++	if (ret)
++		kfree(bind);
++	return ret;
++}
++
++static int nat46_fastpath_clear_wan(struct net *net, char *nat46dev_name)
++{
++	struct net_device *nat46dev;
++	int ret = -ENODEV;
++
++	nat46dev = nat46_lookup_dev(net, nat46dev_name, 1);
++	if (nat46dev) {
++		nat46_fastpath_unbind_dev(net, nat46dev);
++		dev_put(nat46dev);
++		ret = 0;
++	}
++	return ret;
++}
++
+ static int nat46_proc_show(struct seq_file *m, void *v)
+ {
+ 	struct net *net;
+@@ -180,6 +409,25 @@ static ssize_t nat46_proc_write(struct file *file, const char __user *buffer,
+ 			mutex_lock(&add_del_lock);
+ 			nat46_remove(net, devname, tail);
+ 			mutex_unlock(&add_del_lock);
++		} else if (0 == strcmp(arg_name, "wan")) {
++			char *wanname;
++
++			devname = get_devname(&tail);
++			wanname = get_devname(&tail);
++			if (devname && wanname) {
++				printk(KERN_INFO "nat46: fastpath binding %s <- %s\n", devname, wanname);
++				mutex_lock(&add_del_lock);
++				nat46_fastpath_set_wan(net, devname, wanname);
++				mutex_unlock(&add_del_lock);
++			}
++		} else if (0 == strcmp(arg_name, "nowan")) {
++			devname = get_devname(&tail);
++			if (devname) {
++				printk(KERN_INFO "nat46: removing fastpath binding for %s\n", devname);
++				mutex_lock(&add_del_lock);
++				nat46_fastpath_clear_wan(net, devname);
++				mutex_unlock(&add_del_lock);
++			}
+ 		}
+ 	}
+ 
+@@ -222,6 +470,24 @@ static int __net_init nat46_ns_init(struct net *net)
+ 			return -ENOMEM;
+ 		}
+ 	}
++
++	/* Single-pass fastpath hook (see DESIGN.md). Registration failure
++	 * is non-fatal: without it the fastpath binding stays inert and
++	 * all traffic uses the stock xmit path. */
++	nsdata->fastpath_hook.hook = nat46_v6_pre_routing_hook;
++	nsdata->fastpath_hook.pf = NFPROTO_IPV6;
++	nsdata->fastpath_hook.hooknum = NF_INET_PRE_ROUTING;
++	nsdata->fastpath_hook.priority = NAT46_V6_FASTPATH_PRIO;
++	/* No .owner: struct nf_hook_ops has no owner field in 6.12
++	 * (upstream netfilter modules just don't set one; the hook is
++	 * unregistered in nat46_ns_exit() before the module can go). */
++	nsdata->fastpath_hook.priv = nsdata;
++	if (nf_register_net_hook(net, &nsdata->fastpath_hook)) {
++		printk(KERN_WARNING "nat46: v6 fastpath hook registration "
++		       "failed; fastpath disabled in this netns\n");
++	} else {
++		nsdata->fastpath_hook_registered = 1;
++	}
+ 	return 0;
+ }
+ 
+@@ -229,9 +495,18 @@ static void __net_exit nat46_ns_exit(struct net *net)
+ {
+ 	struct nat46_nsdata *nsdata;
+ 
+-	nat46_destroy_all(net);
+-
+ 	nsdata = net_generic(net, nat46_netid);
++	/* Stop the hook and drop the binding (and the lazy defrag hook)
++	 * BEFORE destroying devices: no callback may dereference the
++	 * nsdata or a nat46 device past this point. */
++	if (nsdata->fastpath_hook_registered) {
++		nf_unregister_net_hook(net, &nsdata->fastpath_hook);
++		nsdata->fastpath_hook_registered = 0;
++		synchronize_rcu();
++	}
++	nat46_fastpath_unbind_all(net);
++
++	nat46_destroy_all(net);
+ 	if (nsdata->proc_parent) {
+ 		if (nsdata->proc_entry) {
+ 			remove_proc_entry(NAT46_CONTROL_PROC_NAME, nsdata->proc_parent);
+diff --git a/nat46/modules/nat46-module.h b/nat46/modules/nat46-module.h
+index 9f06c13..036c5c2 100644
+--- a/nat46/modules/nat46-module.h
++++ b/nat46/modules/nat46-module.h
+@@ -16,3 +16,9 @@
+ extern int debug;
+ extern int zero_csum_pass;
+ extern int ip_tos_ignore;
++
++/* Single-pass fastpath (see DESIGN.md): drop any fastpath binding that
++ * points at @dev. Called from nat46_netdev_destroy() BEFORE the device
++ * is unregistered/freed; internally synchronize_rcu()s so the
++ * PRE_ROUTING hook can no longer dereference @dev when it returns. */
++void nat46_fastpath_unbind_dev(struct net *net, struct net_device *dev);
+diff --git a/nat46/modules/nat46-netdev.c b/nat46/modules/nat46-netdev.c
+index 26a1f71..c4ebe63 100644
+--- a/nat46/modules/nat46-netdev.c
++++ b/nat46/modules/nat46-netdev.c
+@@ -257,6 +257,11 @@ err:
+ 
+ static void nat46_netdev_destroy(struct net_device *dev)
+ {
++	/* Drop any single-pass fastpath binding pointing at this device
++	 * BEFORE unregister/free: the PRE_ROUTING hook dereferences the
++	 * stored pointer inside an RCU section, and the unbind's
++	 * synchronize_rcu() is what makes the free below safe. */
++	nat46_fastpath_unbind_dev(dev_net(dev), dev);
+ 	dev->flags &= ~IFF_UP;
+ 	netif_stop_queue(dev);
+ 	netdev_nat46_set_instance(dev, NULL);
+@@ -270,6 +275,30 @@ static int is_nat46(struct net_device *dev) {
+ 	return (priv && (NAT46_DEVICE_SIGNATURE == priv->sig));
+ }
+ 
++struct net_device *nat46_lookup_dev(struct net *net, char *name, int nat46_only)
++{
++	struct net_device *dev;
++	struct net_device *out = NULL;
++
++	if (!net || !name)
++		return NULL;
++	dev_lock_list();
++	dev = first_net_device(net);
++	while (dev) {
++		if ((0 == strcmp(dev->name, name)) && (!nat46_only || is_nat46(dev))) {
++			/* A device still linked in dev_base holds a reference
++			 * from registration, so this increment (same pattern as
++			 * dev_get_by_name()) cannot resurrect a dying device. */
++			dev_hold(dev);
++			out = dev;
++			break;
++		}
++		dev = next_net_device(dev);
++	}
++	dev_unlock_list();
++	return out;
++}
++
+ static struct net_device *find_dev(struct net *net, char *name) {
+ 	struct net_device *dev;
+ 	struct net_device *out = NULL;
+diff --git a/nat46/modules/nat46-netdev.h b/nat46/modules/nat46-netdev.h
+index 75c4d4f..6692496 100644
+--- a/nat46/modules/nat46-netdev.h
++++ b/nat46/modules/nat46-netdev.h
+@@ -25,4 +25,8 @@ void nat46_destroy_all(struct net *net);
+ void nat64_show_all_configs(struct net *net, struct seq_file *m);
+ void nat46_netdev_count_xmit(struct sk_buff *skb, struct net_device *dev);
+ void *netdev_nat46_instance(struct net_device *dev);
++/* Find a device by name in @net (optionally restricted to nat46 devices)
++ * and return it with a reference held (dev_get_by_name()-style), or NULL.
++ * The caller must dev_put() the result. */
++struct net_device *nat46_lookup_dev(struct net *net, char *name, int nat46_only);
+ 
