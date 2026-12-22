@@ -1,27 +1,38 @@
 # Robustness TODO — single-pass fastpath (patch 006 / P5)
 
-Open robustness tests for the single-pass download fastpath. None of
-the items below has been run yet; they are listed here so that the
-staged validation reported in [SINGLE-PASS.md](SINGLE-PASS.md) (clean
-bind/unbind, traffic/DNS/DF-ping, ICMP time-exceeded traceroute,
-upload fallback, 12 bind/unbind cycles under parallel downloads,
-DHCPv6 restore, boot-time hotplug binding) is not mistaken for full
-robustness coverage. Status for every item is **to do**.
+Open robustness tests for the single-pass download fastpath. The table
+items below are still **to do**; they are listed here so that the staged
+validation reported in [SINGLE-PASS.md](SINGLE-PASS.md) (clean bind/unbind,
+traffic/DNS/DF-ping, ICMP time-exceeded traceroute, upload fallback,
+12 bind/unbind cycles under parallel downloads, DHCPv6 restore, boot-time
+hotplug binding) and the **2026-12-22 live r9 run** (below) are not mistaken
+for full robustness coverage.
 
-Update 2026-12-13: the branch now includes upstream master `bcbd3e3` (merge
-`b750caa`: parser bounds, `is_nat46` OOB guard, ICMPv6 minimum-length checks,
-`CAP_NET_ADMIN` on `/proc` writes). On a GL-MT6000 the merged module ran a
-20 min soak with repeated module swaps and binding cycles at line rate with
-0 warnings; items 2 (30–60 min soak), 4 (ICMPv6 errors) and 5 (fragments) are
-still open, so the table below stands unchanged.
+Update 2026-12-13: upstream master `bcbd3e3` was merged (parser bounds,
+`is_nat46` OOB guard, ICMPv6 minimum-length checks, `CAP_NET_ADMIN` on `/proc`
+writes); items 2 (30-60 min soak), 4 (ICMPv6 errors) and 5 (fragments) remain open.
 
-**Update for branch `fix/nat46-robustness` (uncommitted):** a set of
-robustness fixes has been implemented in the worktree (kernel + scripts +
-tests/harness + CI) with local/SDK-level evidence only. **None of the items
-in the table below is thereby done**: every row still requires a hardware
-run, now with the branch build. The "Fixes implemented in the branch" section
-at the end of this file lists what changed and what remains to verify; do
-not read any of it as a completed hardware test.
+**Live validation 2026-12-22 (r9, GL-MT6000, OpenWrt 25.12.6 / kernel 6.12.112,
+MAP-T Sky Italy):** volatile swap from `/tmp` succeeded; a staged-test run that
+failed on an early ping rolled back automatically and correctly, after which the
+`f73c375` ping-retry fix was made (a clean staged run with `f73c375` has not yet
+been redone — see the `staged-test.sh` bullet below);
+permanent install via `apk` (`kmod-nat46-6.12.112.2026.12.22~9cf26317-r9`);
+netifd `config`/`insert` without errors or unknown-command; `/proc/net/nat46/control`
+exposes `# fastpath wan map-wan6_4 eth1.101` / `# fastpath none`; errors propagate
+(wrong-underlay `wan` rc 1 preserving the binding, unknown command rc 1, removing a
+non-existent device rc 1 with no crash, `nowan` idempotent rc 0); ping 1.1.1.1 and
+HTTPS download OK; no `BUG`/`WARNING`/`Oops`; `scripts/check-snapshot.sh` PASS
+(it runs without `SKIP_BINDING=1` on r9 — the `# fastpath` line is present);
+paired benchmark + SQM A/B in `docs/BENCHMARKS.md`. The staged test now includes
+the `f73c375` fix: retry the ping after `wait_map_up` while fw4 reloads.
+
+**Branch `fix/nat46-robustness`:** the fixes are committed (`22a3d4e` review fixes,
+`5f41cdc` `/proc` parser, `f73c375` staged-test ping retry) and the r9 build above
+is that branch's module. **None of the table items below is thereby done** —
+external port-forward, long soak, RPS variation, ICMPv6 errors, fragments,
+IPv6-on-LAN and DNAT/MAC/DNS end-to-end are still owed, plus KVM/QEMU (no
+`/dev/kvm`/QEMU on the build host).
 
 General rule for all items: run with the binding active
 (`wan map-wan6_4 eth1.101` via `/proc/net/nat46/control` or the
@@ -53,16 +64,16 @@ Notes:
 * The upstream robustness fixes (rule-parser bounds `927d60f`, ICMPv6
   heap-overflow checks `7314a17`/`f2bb2eb`, `CAP_NET_ADMIN` on `/proc`
   writes `bcbd3e3`, `is_nat46` OOB guard `795210f`) are now in this
-  branch (merge `b750caa`, `docs/UPSTREAM-SYNC.md`). Still to redo on
-  hardware with the merged build: the 20–30 min soak with bind/unbind
-  (item 2) and the ICMPv6-error test (item 4).
+  branch (`docs/UPSTREAM-SYNC.md`). Still to redo on hardware: the
+  30-60 min soak with bind/unbind (item 2) and the ICMPv6-error test (item 4);
+  the 2026-12-22 live run above is not a substitute for either.
 
-## Fixes implemented in the branch (local evidence only — hardware still owed)
+## Fixes implemented in the branch (committed; live-validated 2026-12-22 for the paths exercised)
 
-These are implemented in the `fix/nat46-robustness` worktree (uncommitted).
-Evidence is cross-builds in scratch copies, userspace models, script dry-runs
-and fake-device tests — **no router load, no KVM run yet**. Each bullet names
-what still has to be verified on hardware before it can be called done.
+These are committed on `fix/nat46-robustness` (`22a3d4e`/`5f41cdc`/`f73c375`) and
+installed as r9. Evidence is cross-builds, userspace models, script tests and the
+2026-12-22 live run above — **still no KVM run** (no `/dev/kvm`/QEMU on the host).
+Each bullet names what still has to be verified before it can be called fully done.
 
 ### Kernel (`nat46/modules/`, workers W1/W2)
 
@@ -78,7 +89,7 @@ what still has to be verified on hardware before it can be called done.
 | Fastpath local destinations | `ipv6_chk_addr(..., strict=0)` exclusion: traffic to any assigned local IPv6 address (MAP-domain, ULA, gateway) is never stolen/translated | Router-local IPv6 services with binding active (TODO items 6–7). Note on semantics (verified against Linux 6.12 `addrconf.c`): `ipv6_chk_addr()` passes `IFA_F_TENTATIVE` as banned flags, so **tentative/DAD addresses are not reported** — this matches this table. The comment at the call site in `nat46-core.c` claims the opposite ("strict == 0 also counts tentative/temporary locals"); that comment is wrong for 6.12 and the kernel comment, not this behaviour, should be fixed |
 | Rule `remove` | Full-string comparison via two-pass allocation (`kvasprintf` idiom) instead of the truncating 200-byte guard that rejected every real rule; errors propagate from the `/proc` writer | `insert` + `remove` of a real production rule via control (harness/KVM) |
 | Binding lifecycle | Re-validation under the bind lock (TOCTOU vs unregister closed), one binding per netns (`-EBUSY`), `NETDEV_CHANGENAME` name refresh, unregister notifier cleanup, idempotent `nowan` for a missing device | Concurrent `wan` vs `ip link del` under load; rename of underlay/nat46dev; hotplug `ifdown` after netifd already removed the device; KASAN/lockdep |
-| `/proc` status & errors | `# fastpath wan <MAPDEV> <UNDERLAY>` / `# fastpath none` lines printed; failed `wan`/`nowan`/`remove` writes now fail the `write(2)` | `check-snapshot.sh` assertion against the branch kernel on the router (TODO gate below) |
+| `/proc` status & errors | `# fastpath wan <MAPDEV> <UNDERLAY>` / `# fastpath none` lines printed; failed `wan`/`nowan`/`remove` writes now fail the `write(2)` | Done 2026-12-22: `check-snapshot.sh` PASS on r9 (`SKIP_BINDING` unset) |
 
 Residual known edges (documented, not hidden): underlay netns-move can leave
 a stale-but-safe binding until `nowan` (no UAF); the in-place rename update
@@ -95,18 +106,23 @@ is a benign torn read at worst (fail-closed fallback; KCSAN would flag it).
   Still to verify: hotplug bind/unbind cycle on the router, including the
   `nowan`-on-missing-device case.
 * `staged-test.sh`: kmodloader-aware staging, sha256+vermagic checked before
-  touching anything, state-aware rollback (no blind reboot). It handles the
+  touching anything, state-aware rollback (no blind reboot), and (from `f73c375`)
+  ping retried after `wait_map_up` while fw4 reloads — the race that previously
+  failed a staged run spuriously. It handles the
   normal starting point correctly: an autoloaded nat46 is recorded as
   `LOADED=stock` (expected, logged as INFO) and unloaded/swapped in step 2 —
   it does **not** refuse to run when nat46 is already loaded. `DRY_RUN=1` only
-  runs the pre-flight checks and exits. Still to verify: a full staged run of
-  a branch build (this is the gate for any hardware claim).
+  runs the pre-flight checks and exits. Observed live 2026-12-22: the voluntary
+  `/tmp` swap succeeded, and one staged run that failed on an early ping (before
+  fw4 finished reloading) rolled back automatically and correctly — that failure
+  motivated the `f73c375` retry. Still to verify: a clean full staged run with
+  `f73c375` in place (not yet redone).
 * `check-snapshot.sh`: assertive (non-zero exit; 2 on ssh failure), env-style
   parameter passing, `# fastpath …` binding assertion, `GRO_DEVS` default
   `eth1` (`""` skips), on-disk module sha (not a staged tmpfs module).
-  Still to verify: against the branch kernel it should pass with
-  `SKIP_BINDING` unset; against `-r8`/stock it must be run with
-  `SKIP_BINDING=1`.
+  Verified 2026-12-22: PASS on the router against r9 with `SKIP_BINDING` unset
+  (previously needed `SKIP_BINDING=1` on the older module without the line);
+  keep `SKIP_BINDING=1` only for stock kernels without the line.
 * `bench*.sh` / `parse-core-s.py`: original exit codes preserved through the
   cleanup traps, curl `--max-time`, measured bytes/durations, explicit
   wire vs payload(`×1.046`, unverified estimate) output. No new numbers are
@@ -115,8 +131,7 @@ is a benign torn read at worst (fail-closed fallback; KCSAN would flag it).
   `file:///work/local-src/nat46` inside the container and refuses if it is not
   under `$WORK`), `OUTDIR=$WORK/artifacts/$MODE` is removed/recreated before
   the build, both `nat46.ko` and the `.apk` are required, and the vermagic is
-  checked (missing `.ko` fails). Still unproven end to end: no real SDK build
-  of the branch has succeeded yet — treat a branch build as unproven until one does.
+  checked (missing `.ko` fails). Built and installed for real on 2026-12-22 (`MODE=local`, r9 — see `docs/BUILD.md` §3-§4).
 * `patch-fw4-ruleset.sh`: verifies the patched fragment, hash-versioned
   backups with rotation, restores only this run's backup on failure.
   `apply-patches.sh`: refuses dirty/non-git targets. `upstream-status.sh`:
@@ -149,7 +164,7 @@ every run, 12 pairs, wire-based) is the result that stands: **P5+P6
 8.76 vs 9.33 core-s/GB (−6.1 %, 95 % CI ±0.26, t = −4.8)**, while
 **P5 alone is +1.2 % (ns)** — i.e. the paired effect is P6's, and P5
 alone has no measurable gain (see `SINGLE-PASS.md`/`BENCHMARKS.md`).
-It is **installed** as `kmod-nat46 r6`. Its robustness cases must be
+At the time it was installed as that build series (historical; the current installed build is r9). Its robustness cases must be
 added to the list above before the build is declared official: GSO
 aggregates under bind/unbind, GSO with ECN, GSO through
 DNAT/port-forward, GSO at the MSS boundary and GSO with RPS enabled.

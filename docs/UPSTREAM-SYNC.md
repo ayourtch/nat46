@@ -1,13 +1,14 @@
 # Upstream sync — 2026-12-13 (updated for the robustness branch)
 
-> **Current state:** `-r8` (`b750caa`, 2026-12-13) is the newest build **validated on
-> hardware and installed**. HEAD (`f0cb461`) is equivalent to `b750caa` for `nat46/`
-> (the 2026-12-14 sync in `51e27ad` is comment-only there), so that merge needs no
-> separate hardware load. The worktree branch `fix/nat46-robustness` carries
-> uncommitted robustness fixes with local/SDK-level evidence only — **no `-r9`
-> package has been built**, nothing from the branch has been loaded on hardware, and
-> its fixes must go through §"Build verification" + the staged test before any claim
-> beyond "tested locally" (see `docs/ROBUSTNESS-TODO.md`).
+> **Current state (2026-12-22):** the r9 build
+> (`kmod-nat46-6.12.112.2026.12.22~9cf26317-r9`) is **installed permanently and validated on
+> hardware** (GL-MT6000, OpenWrt 25.12.6, kernel 6.12.112): volatile swap from `/tmp`
+> (a staged run that failed on an early ping rolled back correctly), permanent `apk` install, netifd `config`/`insert`, `/proc` `# fastpath …` line,
+> error propagation, ping, HTTPS download, paired benchmark — no `BUG`/`WARNING`/`Oops`.
+> It carries the `fix/nat46-robustness` commits `22a3d4e` (review fixes), `5f41cdc` (`/proc`
+> parser) and `f73c375` (staged-test ping retry). Still open are the items in
+> `docs/ROBUSTNESS-TODO.md` (KVM/QEMU, external port-forward, long soak, RPS, ICMPv6
+> errors, fragments, IPv6-on-LAN, DNAT/MAC/DNS end-to-end) — they are not claimed done.
 
 Merge of upstream/master into this fork, merge commit
 `b750caab3a2d2d330917cf257ba5a2ae89c94ee2` (2026-12-13), followed by the
@@ -31,12 +32,10 @@ reintroduced, and `nat46-core.h` declares no dead prototypes):
 | `14efd84` | Hold an instance reference while dumping the configuration | already present (RCU form) — `nat64_show_all_configs()` holds `rcu_read_lock()` for the whole dump; invalid/deleting instances skipped |
 
 Build verified 2026-12-14 (SDK, kernel 6.12.112, `-Wall -Werror`): exit 0,
-`vermagic: 6.12.112 SMP mod_unload aarch64`; `tests/*.py` pass. **The artifact
-installed on the router remains `-r8` (merge `b750caa`, validated on hardware
-2026-12-13).** This merge itself has not been loaded on hardware *as a separate
-artefact*, but it is comment-only for `nat46/` against `b750caa` (see the state
-note at the top), so functionally `-r8` covers it; a `-r9` rebuild would only be
-needed to ship the robustness-branch fixes (see `docs/BUILD.md` §3).
+`vermagic: 6.12.112 SMP mod_unload aarch64`; `tests/*.py` pass. Since then the
+robustness fixes were committed (`22a3d4e`, `5f41cdc`, `f73c375`) and the resulting
+r9 build was installed and validated on hardware on 2026-12-22 (see the state note
+at the top and `docs/BUILD.md` §3–§4 for the pin/MODE=local note).
 
 Disposition of all 27 upstream commits (`04923c5..bcbd3e3`, chronological):
 
@@ -97,24 +96,33 @@ The merged gating (`bff2c2a`) takes `netns_local` for `< 6.12.114` and
 6.13–6.14, so on the target kernel **6.12.112** the `netns_local` branch is
 compiled — no ungated `netns_immutable` in the build.
 
-## Build verification (2026-12-13)
+## Build verification (current r9, 2026-12-22)
 
-SDK build of the merge (see `docs/BUILD.md`): exit 0, no warnings beyond the
-known `STAGING_DIR` notice.
+SDK build (see `docs/BUILD.md`): exit 0, no warnings beyond the known
+`STAGING_DIR` notice. The installed apk was built with `MODE=local` from the tree
+of `5f41cdcc66bc0db3958ac146efb42176df250483` (snapshot stamper `9cf26317` in the
+version string; `nat46/modules/*` byte-identical, the snapshot differs only by the
+empty tracked `test-harness/test-data/captured/.keep`); `f73c375…` changes only the staged-test script.
 
 | Artifact | Size | SHA256 |
 |---|---|---|
-| `nat46.ko` | 59864 | `6559f324fc8b38cca25873419e0ad6fab98bee6c2c0fb99625a1ef675fa58195` |
-| `kmod-nat46-6.12.112.2026.12.13~b750caab-r8.apk` | 23211 | `c5da987d0d3070b974a78d70d2c8bef7e125f92dcf5cd879ddf66261f986e9a9` |
+| `nat46.ko` (stripped, r9, installed) | 65728 | `0cc76e02f09c519ec796e87b051392f5c4b1c7be4d48eb98d2ca38f71d0f6167` |
+| `nat46.unstripped.ko` (r9) | 399896 | `17d6d62775f42e2ea971d68474799c78752dd01f1f141f832fcd05114de33d42` |
+| `kmod-nat46-6.12.112.2026.12.22~9cf26317-r9.apk` | 25252 | `fb4d26db424f768d3ac8f386a20fa00d214154635033478115331f3cebeb1e75` |
 
 `vermagic: 6.12.112 SMP mod_unload aarch64`, `depends: nf_defrag_ipv6`.
-Status: **validated on hardware (2026-12-13)** — volatile load from tmpfs followed by a 20 min
-soak (0 warnings), a module-swap A/B against the pre-merge `r6` build on the same session
-reported as parity, then installed persistently as `-r8` and verified after reboot
-(`wan6_4` up, CE route, fastpath rebind at 21.9 s, 0 warnings). The single-number values
-reported at install (5.57 core-s/GB at 974 Mbps; 6.63/6.76 vs 6.91/6.46 at ~978 Mbps) had
-no n/CI/method/raw data in this repo and are **declassified to anecdotal observations** in
-`docs/BENCHMARKS.md` — they are not evidence and support no "~19 → 5.57" headline.
+Status: **validated on hardware (2026-12-22)** — volatile loads from `/tmp` (when a
+staged-test ping raced the fw4 reload, automatic rollback correctly restored the on-disk
+module; a clean staged-test rerun with the `f73c375` retry fix is still to do), then
+permanent `apk` install; netifd `config`/`insert` without
+errors; `/proc/net/nat46/control` exposes `# fastpath wan map-wan6_4 eth1.101` /
+`# fastpath none`; errors propagate (wrong-underlay `wan` and unknown command
+return rc 1 preserving the binding, removing a non-existent device returns rc 1
+with no crash, `nowan` is idempotent rc 0); ping 1.1.1.1 and HTTPS download OK;
+no `BUG`/`WARNING`/`Oops`. Paired benchmark and SQM A/B: `docs/BENCHMARKS.md`.
+Older single-observation install-time numbers were re-examined from preserved raw
+samples and are declassified in `docs/BENCHMARKS.md` (a single short post-reboot
+burst, not used as a headline; not reproduced by the 2026-12-22 paired runs).
 
 Staged load on OpenWrt 25.12.6: `/sbin/insmod` is `kmodloader` and resolves modules **by name**
 inside `/lib/modules/<version>/`, so `insmod /tmp/foo.ko` fails with `Failed to find foo`. To load
@@ -124,20 +132,23 @@ delete the file afterwards — the module stays in RAM and the persistent file i
 
 ## Limits
 
-* Verified so far: build + static checks + userspace models, a 20 min soak on
-  the GL-MT6000 with repeated module swaps/binding cycles (0 warnings) and a
-  paired A/B against the pre-merge build (parity). The longer robustness suite
+* Verified (historical, pre-merge build, 2026-12-13 — not the current state): build +
+  static checks + userspace models, a 20 min soak on the GL-MT6000 with repeated
+  module swaps/binding cycles (0 warnings) and a paired A/B against the pre-merge
+  build (parity). Current state is the r9 live validation at the top of this file.
+  The longer robustness suite
   (30-60 min soak, ICMPv6 error translation, fragments, external port-forward)
   is still open (`docs/ROBUSTNESS-TODO.md`).
 * Behaviour deltas vs the pre-merge fork: non-zero inner IPv4 ID for ICMPv6
   errors, DS byte copied v6→v4 unless `ip_tos_ignore=1`, `/proc` writes need
   `CAP_NET_ADMIN`.
-* **Robustness branch (`fix/nat46-robustness`, uncommitted, not on hardware):**
-  kernel fixes (IPv4 header linearisation, stale `CHECKSUM_COMPLETE` drop,
-  `0 → 0xffff` normalisation, stricter GSO eligibility, fastpath local-destination
-  exclusion, binding re-validation/`-EBUSY`/rename handling, `/proc` error
-  propagation and `# fastpath …` status, `remove` fix) plus script/harness/CI
-  hardening (safe-default `rx-gro-list`, assertive `check-snapshot.sh`,
-  kmodloader-aware `staged-test.sh`, `badcsum` KVM case). Evidence so far is
-  local/SDK only; hardware validation is still owed (see
-  `docs/ROBUSTNESS-TODO.md`).
+* **Robustness branch (`fix/nat46-robustness`, commits `22a3d4e`/`5f41cdc`/`f73c375`,
+  installed as r9 and validated live 2026-12-22 for the paths exercised):** kernel fixes
+  (IPv4 header linearisation, stale `CHECKSUM_COMPLETE` drop, `0 -> 0xffff`
+  normalisation, stricter GSO eligibility, fastpath local-destination exclusion,
+  binding re-validation/`-EBUSY`/rename handling, `/proc` error propagation and
+  `# fastpath …` status, `remove` fix) plus script/harness/CI hardening
+  (safe-default `rx-gro-list`, assertive `check-snapshot.sh`, kmodloader-aware
+  `staged-test.sh` incl. the `f73c375` ping retry, `badcsum` KVM case). The live run
+  covers install/netifd/`/proc`/error paths, ping/download and benchmarks; the
+  remaining TODO items in `docs/ROBUSTNESS-TODO.md` are still open.

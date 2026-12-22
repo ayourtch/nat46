@@ -9,16 +9,21 @@ against kernel 6.12.112. The pre-merge patch series against `04923c5` (the revis
 the OpenWrt v25.12.6 `kmod-nat46` package) is kept unchanged under `patches/04923c5/`.
 Nothing is installed automatically.
 
-**Status:** the merged build `b750caa` (`kmod-nat46-6.12.112.2026.12.13~b750caab-r8`) was
-validated on hardware and installed persistently on a GL-MT6000 on 2026-12-13 (volatile tmpfs
-load, 20 min soak with 0 warnings, verified after reboot). HEAD (`f0cb461`) is equivalent to
-`b750caa` for `nat46/` — the 2026-12-14 sync in `51e27ad` is comment-only there. The branch
-`fix/nat46-robustness` in this worktree additionally carries **uncommitted robustness fixes
-that are not yet validated on hardware**: build and test them (SDK build + staged test +
-[docs/ROBUSTNESS-TODO.md](docs/ROBUSTNESS-TODO.md)) before any use. Single observations
-reported at the `-r8` install without n/CI/method/raw data in this repo are **not** used as
-evidence here; they are declassified in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Details:
-[docs/UPSTREAM-SYNC.md](docs/UPSTREAM-SYNC.md).
+**Status:** the current build, `kmod-nat46-6.12.112.2026.12.22~9cf26317-r9`, was installed
+permanently and validated on a GL-MT6000 on **2026-12-22** (see *Results* and
+[docs/ROBUSTNESS-TODO.md](docs/ROBUSTNESS-TODO.md)): volatile loads from `/tmp` (when a
+staged-test ping raced the fw4 reload, automatic rollback correctly restored the on-disk
+module; a clean staged-test rerun with the `f73c375` retry fix is still to do), then
+permanent `apk` install; netifd `config`/`insert` without errors; ping and
+HTTPS download OK; no `BUG`/`WARNING`/`Oops`. The branch `fix/nat46-robustness` carries the
+robustness fixes in commits `22a3d4e` (review fixes), `5f41cdc` (`/proc` parser) and
+`f73c375` (staged-test ping retry). Not yet done: KVM/QEMU harness (no `/dev/kvm` on the
+build host), external port-forward, long soak with bind/unbind, RPS variation, ICMPv6
+errors, fragments, IPv6-on-LAN and DNAT/MAC/DNS end-to-end (see
+[docs/ROBUSTNESS-TODO.md](docs/ROBUSTNESS-TODO.md)). Old single-observation install-time
+figures are withdrawn/declassified as anecdotal in
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md). Details:
+[docs/UPSTREAM-SYNC.md](docs/UPSTREAM-SYNC.md) and [docs/BUILD.md](docs/BUILD.md).
 
 ## Why
 
@@ -54,11 +59,17 @@ the paired P5+P6 row is wire-based (`eth1` RX bytes, headers included). See
 | Stock (verified) | 18.7 ± 1.5 | single flow, ~407 Mbps (plausibly payload-based) |
 | + P1–P4 (GSO v2) | 10.3 ± 0.9 | single flow, ~690–770 Mbps: **≈ −45 % vs stock** (plausibly payload-based) |
 | + P5+P6 fastpath, at line rate | **8.76 vs 9.33 off** | paired A/B, 8 streams, ~960 Mbps in selected windows, 12 pairs: **−6.1 %** (95 % CI ±0.26, t = −4.8) — **wire-based** |
+| Current build (2026-12-22), fastpath ON vs OFF, SQM ON | **6.82 vs 7.54** | paired download, 8 HTTPS streams to Ookla `…/download?size=2000000000`, 12 s/run, warmup discarded, windows >500 Mbps wire, n=8 pairs: **−0.72 ± 0.33 core-s/GB (95 % CI), −9.5 %**; wire ~965/968 Mbps, payload measured separately from curl ~886/888 Mbps — **core-s/GB wire-based**; combined with the previous same-datapath build n=14: 6.88 vs 7.71, −0.82 ± 0.20 (−10.7 %) |
 | P5 only, same test | 9.28 vs 9.17 | +1.2 %, not significant (wire-based) |
 
-The −6.1 % (wire-based, paired P5+P6) is the only fastpath effect that survives a paired A/B;
-the historical single-flow −13 % for P5 alone is **not confirmed** by the paired test and must
-not be used as a headline. Earlier block-ordered runs were confounded by a monotonic time
+The 2026-12-22 paired result above (−9.5 % final artefact, SQM ON; −10.7 % combined n=14)
+confirms the fastpath effect on the current build. SQM (cake on `eth1`) itself costs
++0.30 ± 0.22 core-s/GB (+4.5 %, fastpath ON, n=12 pairs); with SQM OFF the fastpath paired A/B
+(n=4) reads 6.29 vs 7.59 (−17.2 %). The historical single-flow −13 % for P5 alone is **not
+confirmed** by paired tests and must not be used as a headline. See
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md) for method, caveats and the declassified old
+single-observation headline (5.57, now withdrawn as a baseline: a 2026-12-22 re-examination found it
+real but a single post-reboot burst of 9 windows — see docs/BENCHMARKS.md). Earlier block-ordered runs were confounded by a monotonic time
 trend. Method, caveats and the declassified install-time observations:
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [docs/SINGLE-PASS.md](docs/SINGLE-PASS.md).
 Raw samples are outside this repo and are not recomputed by CI.
@@ -76,14 +87,19 @@ Raw samples are outside this repo and are not recomputed by CI.
   over the file). Binding state is visible in `/proc/net/nat46/control` as
   `# fastpath wan <MAPDEV> <UNDERLAY>` / `# fastpath none` (branch kernel), and
   [`scripts/check-snapshot.sh`](scripts/check-snapshot.sh) asserts it (non-zero exit on
-  failure; `SKIP_BINDING=1` on kernels without that line).
+  failure; `SKIP_BINDING=1` only on kernels without that line — the current r9 module prints
+  it, and `scripts/check-snapshot.sh` PASSed on the router with the 2026-12-22 live install).
 * Build: 25.12.6 SDK; preferred is pinning this fork in the **OpenWrt SDK package Makefile**
   (`$SDK/package/kernel/nat46/Makefile`, not `nat46/Makefile` in this repo, which is the
   upstream package Makefile) or `scripts/build-patched.sh` (`MODE=fork|local|legacy`; see
   [docs/BUILD.md](docs/BUILD.md)). `PKG_RELEASE` must be set before the `KernelPackage` eval.
-  No `-r9` package of the robustness fixes has been built or validated; installed is
-  `-r8`/`b750caa`. The consolidated `patches/upstream-master/14efd84-perf.patch` predates
-  the robustness branch.
+  Recommended pin: `PKG_SOURCE_VERSION:=f73c375e453695f63801b775c10610acd5db790a` (or branch
+  HEAD), `PKG_RELEASE:=9`. Honest note: the apk installed on 2026-12-22 was built with
+  `MODE=local` from the tree of commit `5f41cdcc66bc0db3958ac146efb42176df250483`; the local
+  snapshot commit `9cf26317` in its version string has the same module sources (inner stamper; the `nat46/modules/*` sources are byte-identical (the snapshot differs only by the empty tracked file `test-harness/test-data/captured/.keep`, absent in the snapshot)), and
+  `f73c375` adds only the staged-test ping-retry script fix (no module change); later
+  docs-only commits do not change the code. The consolidated
+  `patches/upstream-master/14efd84-perf.patch` predates the robustness branch.
 * Promote only after a staged test (`scripts/staged-test.sh`, kmodloader-aware); keep the
   previous apk for rollback ([docs/RUNBOOK.md](docs/RUNBOOK.md)).
 
@@ -109,11 +125,13 @@ Raw samples are outside this repo and are not recomputed by CI.
   (60790 → 22669 preserved; a full recompute would give 22663, which P1 by design does not
   produce). Real forwarded traffic carries a valid checksum, and `tests/csum_model.py`
   validates the incremental math against a full recompute.
-* The `fix/nat46-robustness` fixes are **not yet validated on hardware** (SDK/local tests
-  only so far). The robustness suite (external port-forward, 30–60 min soak with
-  bind/unbind, RPS, ICMPv6 errors, fragments, DNAT/MAC/DNS end-to-end) is still open:
-  [docs/ROBUSTNESS-TODO.md](docs/ROBUSTNESS-TODO.md). Do not read the branch fixes as
-  production-ready until that hardware pass is done.
+* The `fix/nat46-robustness` fixes were validated live on 2026-12-22 for the paths actually
+  exercised (volatile swap with rollback, permanent install, netifd `config`/`insert`,
+  `/proc` status line, error propagation for wrong-underlay `wan` / unknown command /
+  removing a non-existent device / idempotent `nowan`, ping, HTTPS download, paired
+  benchmark, SQM A/B). Still open and **not** claimed: KVM/QEMU, external port-forward,
+  long soak with bind/unbind, RPS variation, ICMPv6 errors, fragments, IPv6-on-LAN,
+  DNAT/MAC/DNS end-to-end — see [docs/ROBUSTNESS-TODO.md](docs/ROBUSTNESS-TODO.md).
 * Binaries are not committed; hashes are documented in [docs/BUILD.md](docs/BUILD.md).
 * The historical reviewer panel in [docs/BLIND-PANEL.md](docs/BLIND-PANEL.md) is design
   history only — **not evidence** for any measured or validated claim (see its header).

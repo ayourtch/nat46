@@ -8,17 +8,18 @@ is executed by this repository.
 Replace the example LAN address with your own if needed; `192.168.1.1` is used as the generic
 gateway/router address throughout.
 
-> **Status note (updated):** the merge `b750caa`
-> (`kmod-nat46-6.12.112.2026.12.13~b750caab-r8`, see `docs/BUILD.md` §3–§4 and
-> `docs/UPSTREAM-SYNC.md`) **was validated on hardware and installed persistently on
-> 2026-12-13** (volatile load, 20 min soak, verified after reboot) — earlier drafts of
-> this note calling it "not yet validated" are superseded. The pin/version facts in §1
-> below are a dated read-only snapshot (stock `04923c51`/`-r1`, r6 era) kept for the
-> rollback facts (stock hash, paths), which are unchanged. The robustness branch
-> (`fix/nat46-robustness`, uncommitted) is **not** validated on hardware: promote it
-> only via the staged sequence in §3 (now automated by the updated
-> `scripts/staged-test.sh`) after the checks in `docs/ROBUSTNESS-TODO.md`. No `-r9`
-> package of the branch fixes exists yet.
+> **Status note (2026-12-22):** the current build
+> (`kmod-nat46-6.12.112.2026.12.22~9cf26317-r9`, see `docs/BUILD.md` §3–§4 and
+> `docs/UPSTREAM-SYNC.md`) **was installed permanently and validated on hardware on
+> 2026-12-22**: volatile load from `/tmp` succeeded (one staged run failed on an early ping and rolled back correctly; a clean staged run with the `f73c375` retry has not yet been redone), then permanent
+> `apk` install; netifd `config`/`insert` without errors; ping 1.1.1.1 and HTTPS
+> download OK; `/proc/net/nat46/control` shows `# fastpath wan map-wan6_4 eth1.101`;
+> no `BUG`/`WARNING`/`Oops`; `scripts/check-snapshot.sh` PASS on the router. The
+> pin/version facts in §1 below are a dated read-only snapshot (stock era) kept for
+> the rollback facts (stock hash, paths), which are unchanged. Keep the previous apk
+> (or the stock `.ko`/`.apk`) for rollback as in §4–§5; promote only via the staged
+> sequence in §3 (`scripts/staged-test.sh`, incl. the `f73c375` ping retry after
+> `wait_map_up` while fw4 reloads).
 
 ---
 
@@ -329,7 +330,8 @@ image replaced by an incompatible file.
    module — pass `EXPECTED_SHA256=<custom>`/`$1` after a persistent install), loaded +
    vermagic, complete fw4 fragment, `rx-gro-list off` on `GRO_DEVS` (default `eth1`; `""`
    skips), and the single-pass binding via the `# fastpath wan …`/`# fastpath none` line in
-   `/proc/net/nat46/control` (`SKIP_BINDING=1` on kernels without that line, e.g. stock/-r8).
+   `/proc/net/nat46/control` (r9 prints that line, so no `SKIP_BINDING=1` is needed;
+   reserve `SKIP_BINDING=1` for kernels without the line, e.g. stock).
 3. **Stock `.ko`**: `ssh router 'cp /lib/modules/6.12.112/nat46.ko /root/nat46-backup/nat46.ko.stock; sha256sum /root/nat46-backup/nat46.ko.stock'`
    → must be `bcf5e0…3dee6`; also copy it to the workstation.
 4. **Stock `.apk`**: download with internet from the official kmods feed and copy to both sides.

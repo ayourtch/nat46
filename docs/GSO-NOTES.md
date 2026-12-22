@@ -232,8 +232,10 @@ and add AP devices only deliberately, after measuring.
    verify downloaded-file hashes); real fragments and ICMPv6 errors.
 2. Persistence: cold-boot validation of the hotplug script with the new
    configurable device list (values after reboot and after interface bounce,
-   no repeated WARNING/ERROR logs) — still owed on hardware for the branch
-   version, as is the new no-configuration refusal path.
+   no repeated WARNING/ERROR logs). The branch build was installed and
+   exercised live on 2026-12-22 (netifd config/insert, ping/download, paired
+   benchmark with `rx-gro-list off`), but a dedicated cold-boot pass and the
+   no-configuration refusal path are still owed on hardware.
 3. Measurements: single-flow upload and the non-MAP forwarding impact of
    `rx-gro-list off` (see above).
 

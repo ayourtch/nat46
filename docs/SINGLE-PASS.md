@@ -34,8 +34,11 @@ round-trip) for plain non-GSO packets; GSO superpackets take the P6 path in the 
 
 > **Branch status (`fix/nat46-robustness`):** the robustness fixes described below
 > (netfilter-scope guarantees, local-destination exclusion, binding hardening, `/proc`
-> status and error propagation) are implemented in this worktree but **not yet validated
-> on hardware**. The validated artefact remains `-r8`/`b750caa`.
+> status and error propagation) are in commits `22a3d4e`/`5f41cdc`/`f73c375` and were
+> **validated live on 2026-12-22** as r9 (`kmod-nat46-…~9cf26317-r9`, installed
+> permanently on the GL-MT6000), for the paths exercised (see Limits): volatile swap, netifd `config`/`insert`,
+> `# fastpath wan map-wan6_4 eth1.101`, error propagation, ping/HTTPS download, paired
+> benchmark (see BENCHMARKS/ROBUSTNESS-TODO). The longer robustness suite stays open.
 
 ## How it works
 
@@ -270,15 +273,18 @@ are in [BENCHMARKS.md](BENCHMARKS.md).
   end-to-end DNAT/MAC-block/DNS-block validation, and a test with
   IPv6 re-enabled on the LAN. See [ROBUSTNESS-TODO.md](ROBUSTNESS-TODO.md)
   for the objective and pass criterion of each.
-* **Branch fixes not covered on hardware yet:** the local-destination
-  exclusion, the binding re-validation/`-EBUSY`/rename handling, the
-  `/proc` error propagation and the `# fastpath …` status line above
-  have local/SDK-level evidence (cross-build, script and model tests)
-  but no router run; known residual edges are the theoretical netns-move
-  of the underlay (`dev_change_net_namespace` leaves a stale but safe
-  binding until `nowan`) and a benign torn-name read on rename (KCSAN
-  would flag the in-place name update). Treat none of the branch items
-  as hardware-verified until the TODO list is run with the branch build.
+* **Branch fixes — live coverage (2026-12-22) and remaining gaps:** on hardware as r9
+  only the paths actually exercised were validated: permanent install, netifd
+  `config`/`insert`, the `/proc` `# fastpath …` status line and error propagation
+  (wrong-underlay `wan` rc 1 preserving the binding, unknown command rc 1, removing a
+  non-existent device rc 1 without crash, idempotent `nowan` rc 0), ping/HTTPS
+  download and the paired benchmark. **Not** verified on hardware (still listed as
+  to-verify in ROBUSTNESS-TODO): the local-destination exclusion, `-EBUSY` on a
+  second binding, and rename handling. Also still open: external port-forward,
+  long soak, RPS, ICMPv6 errors, fragments, IPv6-on-LAN, DNAT/MAC/DNS end-to-end.
+  Known residual edges: the theoretical netns-move of the underlay
+  (`dev_change_net_namespace` leaves a stale but safe binding until `nowan`) and a
+  benign torn-name read on rename (KCSAN would flag the in-place name update).
 
 ## GSO aggregates (patch 007, adopted)
 
@@ -312,6 +318,6 @@ block-ordered comparisons (CLI: 12.93 / 12.43 / 11.61; 4 streams:
 regardless of the variant, because of a monotonic time trend. Only
 the paired design is used.
 
-Decision: **adopted** as `kmod-nat46 r6`. The GSO-specific robustness
+Decision (historical, at the time): adopted in that build series; the currently installed build is r9 (see the branch-status note at the top). The GSO-specific robustness
 cases (aggregates under bind/unbind, ECN, DNAT, RPS, MSS boundary)
 are in [ROBUSTNESS-TODO.md](ROBUSTNESS-TODO.md).

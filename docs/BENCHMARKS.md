@@ -181,14 +181,19 @@ warning/oops) are listed in `docs/SINGLE-PASS.md`; the remaining robustness item
 
 ## Caveats
 
-* **Install-time observations, declassified (not evidence):** at the `-r8`/`b750caa`
-  install on 2026-12-13 single steady-state values were reported (5.57 core-s/GB at
-  ~974 Mbps after reboot; a module-swap parity pair 6.63/6.76 vs 6.91/6.46 core-s/GB at
-  ~978 Mbps). They carry **no n, no CI, no stated method/window and no raw data in this
-  repo**, are absent from the batteries above, and are inconsistent in scale with the
-  paired wire-based rows. They are recorded here only so the numbers are not quoted
-  elsewhere as results; the "~19 → 5.57 core-s/GB" headline derived from them is
-  **withdrawn**. The credible figures are stock 18.7 → P1–P4 10.3 core-s/GB single-flow
+* **Old install-time headline, declassified and not reproduced:** a previous build's
+  install on 2026-12-13 produced single steady-state values (a "19 -> mid-5 core-s/GB"
+  headline and a module-swap parity pair). Re-examining the preserved raw samples with
+  today's parser shows the same method/interface/threshold; the 5.57 core-s/GB reading
+  is arithmetically real but is a **single 9-window burst after a reboot** (see the
+  historical note in the 2026-12-22 section). It was **not reproduced** by the paired
+  2026-12-22 runs, so the headline derived from it is **withdrawn** as a baseline.
+  SQM (cake on `eth1`) costs about +0.30 core-s/GB today; it was already enabled in
+  config from 2026-12-12 22:55 (the 5.57 post-reboot run may have included it, while
+  the historical 2×2 runs on 2026-12-12 18:45 were SQM-off — see the historical note),
+  and the rest of the gap is unexplained (session/background noise). A single short
+  observation is not robust evidence.
+  The credible figures are stock 18.7 → P1–P4 10.3 core-s/GB single-flow
   (≈ −45 %, plausibly payload-based) and paired P5+P6 8.76 vs 9.33 (−6.1 %, wire-based).
 * **"Line rate" wording:** the paired test's ~880 Mbps aggregate / ~960 Mbps in selected
   windows are rates *observed in intervals above the 500 Mbps selection threshold* on a
@@ -292,6 +297,59 @@ byte), so the block means were re-checked with a fixed-rate test (5 streams, `--
 6 pairs, runs at >=750 Mbps only): r7 - r6 = 0.00 +- 0.28 (t = 0). The earlier -5 % / +5 %
 blocks were rate and batch artifacts, not a module effect.
 
+
+## 2026-12-22: paired benchmark on the current build (r9), SQM A/B
+
+Live validation of the r9 build installed permanently on the GL-MT6000 (OpenWrt
+25.12.6, kernel 6.12.112, MAP-T Sky Italy). Method, same shape as the paired rig:
+8 parallel HTTPS streams to an Ookla server (`/download?size=2000000000`), 12 s/run,
+warmup run discarded, sampler at 1 Hz on the router (`/proc/stat` + `eth1`
+rx_bytes), order alternated AB/BA within each pair, core-s/GB computed only over
+intervals **> 500 Mbps wire**, reported in **core-s/GB wire**. Payload throughput
+was measured **separately** from the `curl` counters (observed wire/payload ratio
+~1.089-1.090, e.g. 964.7/885.7 Mbps) — it is *not* wire/1.046; the `x1.046` factor
+remains only the legacy, unverified estimate of `scripts/parse-core-s.py` (see the
+note at the top). Environment: ft46 flowtable present, `rps_cpus` = `e` (all
+cores), `rx-gro-list off`, SQM cake on `eth1` was **ON** (assumed/confirmed by the
+restored qdisc) in the final and combined fastpath runs, and toggled in the SQM A/B.
+
+| Test (paired, binding toggled every run) | n pairs | ON | OFF | Delta (95 % CI) | Effect |
+|---|---|---|---|---|---|
+| Final artefact, SQM ON, fastpath ON vs OFF (pool: 4+4 pairs, two sessions) | 8 | 6.82 | 7.54 | −0.72 ± 0.33 | **−9.5 %** (wire ~965/968 Mbps; payload measured separately ~886/888 Mbps) |
+| Combined with the previous same-datapath build, SQM ON (8 + 6 pairs from two builds/sessions) | 14 | 6.88 | 7.71 | −0.82 ± 0.20 | −10.7 % |
+| SQM A/B, fastpath ON fixed (SQM ON vs OFF; pool: 6+6 pairs, two sessions) | 12 | SQM ON 6.85 | SQM OFF 6.56 | +0.30 ± 0.22 | **+4.5 % cost of SQM** |
+| Fastpath A/B with SQM OFF | 4 | 6.29 | 7.59 | −1.31 ± 0.61 | −17.2 % |
+
+Reading: the fastpath effect is confirmed on the current build (−9.5 % final
+artefact, −10.7 % combined). Part of the gap to the old single observation is
+explained (SQM ~0.30 where applicable — see the historical note below); the
+residue is unexplained (session/background noise). These rows are wire-based
+and must not be mixed with the plausibly payload-based single-flow rows above.
+The 2026-12-22 numbers were produced by ad-hoc harnesses outside this repo
+(`bench_live.py`/`bench_sqm.py`, incl. the SQM toggle); the equivalent in-repo
+form is `scripts/bench-paired.sh` + `scripts/sampler-v2.sh` +
+`scripts/parse-core-s.py`, with the SQM A/B done by manually toggling SQM —
+see *Reproducing* below.
+
+### Historical note: the old 5.57 observation vs today's paired figures
+
+A later re-examination of the raw samples (same sampler/parser/threshold:
+`eth1` RX, HZ=100, >500 Mbps windows) shows the old 5.57 core-s/GB wire value is
+arithmetically real but **weak evidence**: a single burst of 9 one-second windows
+(~1.1 GB) immediately after a reboot, against paired runs the same afternoon
+reading 6.46-6.91 and today's 12 s x n=8-14 pairs. SQM timing is ambiguous for
+that burst: the SQM config was already `enabled=1` from 2026-12-12 22:55
+(snapshot), so the 5.57 may already include cake (SQM explaining ~0 of that gap),
+whereas the 2026-12-12 18:45 2x2 table (5.63-5.89) was taken with SQM still OFF.
+Today the previous build with SQM ON (~6.97) is close to the current build
+(~6.82), so the module is not the cause. Indicative decomposition of the gap
+to 5.57: SQM 0-0.30, short-burst/session variance 0.4-0.9, endpoint/rate/GRO
+0.1-0.2, background at most +/-0.15 (idle 0.024 vs 0.04 core), two `tcpdump`
+processes on `br-lan` active during the 2026-12-22 benches (0-0.4, unverified),
+residue 0-0.4. At parity SQM OFF today (6.29) vs the 2x2 SQM-OFF values
+(5.63-5.89) the remaining gap is 0.40-0.66. Treat 5.57 as an optimistic lower
+bound from one session, not a baseline: the robust baselines are today's paired
+6.29 (SQM OFF) / 6.82 (SQM ON), fastpath ON.
 
 ## Reproducing the measurement
 
