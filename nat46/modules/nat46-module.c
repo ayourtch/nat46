@@ -664,12 +664,23 @@ static ssize_t nat46_proc_write(struct file *file, const char __user *buffer,
 			mutex_lock(&add_del_lock);
 			nat46_configure(net, devname, tail);
 			mutex_unlock(&add_del_lock);
+			/* Terminal for this write: the rule is the rest
+			 * of the buffer and config parsing consumes it
+			 * destructively (in its own tail copy), leaving
+			 * proc's tail pointing at the first rule token.
+			 * Continuing the loop would re-read rule tokens
+			 * (e.g. local.style) as commands and fail the
+			 * write with -EINVAL. */
+			break;
 		} else if (0 == strcmp(arg_name, "insert")) {
 			devname = get_devname(&tail);
 			pr_info("nat46: insert new rule into device (%s) with '%s'\n", devname, tail);
 			mutex_lock(&add_del_lock);
 			nat46_insert(net, devname, tail);
 			mutex_unlock(&add_del_lock);
+			/* Terminal for this write, same reason as
+			 * config above. */
+			break;
 		} else if (0 == strcmp(arg_name, "remove")) {
 			devname = get_devname(&tail);
 			if (!devname) {
@@ -687,8 +698,11 @@ static ssize_t nat46_proc_write(struct file *file, const char __user *buffer,
 			 * nat46_remove()'s -ENODEV/-EINVAL/-ENOMEM. */
 			ret = nat46_remove(net, devname, tail);
 			mutex_unlock(&add_del_lock);
-			if (ret)
-				break;
+			/* Terminal for this write, same reason as
+			 * config above (rule = rest of buffer, parsed
+			 * destructively); ret already holds any
+			 * propagated error. */
+			break;
 		} else if (0 == strcmp(arg_name, "wan")) {
 			char *wanname;
 
@@ -704,8 +718,10 @@ static ssize_t nat46_proc_write(struct file *file, const char __user *buffer,
 			mutex_lock(&add_del_lock);
 			ret = nat46_fastpath_set_wan(net, devname, wanname);
 			mutex_unlock(&add_del_lock);
-			if (ret)
-				break;
+			/* Terminal for this write (one binding command
+			 * per write in all in-tree callers); ret holds
+			 * any propagated error. */
+			break;
 		} else if (0 == strcmp(arg_name, "nowan")) {
 			devname = get_devname(&tail);
 			if (!devname) {
@@ -717,8 +733,8 @@ static ssize_t nat46_proc_write(struct file *file, const char __user *buffer,
 			mutex_lock(&add_del_lock);
 			ret = nat46_fastpath_clear_wan(net, devname);
 			mutex_unlock(&add_del_lock);
-			if (ret)
-				break;
+			/* Terminal for this write, as wan above. */
+			break;
 		} else {
 			/* Unknown command: fail the write instead of
 			 * silently reporting success. Commands consumed
@@ -741,7 +757,11 @@ static ssize_t nat46_proc_write(struct file *file, const char __user *buffer,
 	 * return -1/0, and netifd's map writer does not check); `remove`
 	 * and `wan`/`nowan` argument/validation errors propagate.
 	 * `nowan` itself stays idempotent (missing dev / no binding =
-	 * success, see nat46_fastpath_clear_wan()). */
+	 * success, see nat46_fastpath_clear_wan()).
+	 * Loop terminals: config/insert/remove/wan/nowan end the write
+	 * (they consume the rest of the buffer); only add/del — fixed
+	 * one-argument commands — may repeat in a single write, and a
+	 * genuinely unknown first/next command still fails -EINVAL. */
 	return ret ? ret : (ssize_t)count;
 }
 
