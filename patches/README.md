@@ -95,11 +95,19 @@ Notes:
 * `PKG_MIRROR_HASH:=skip` is required — without it the download fails with
   `Cannot find appropriate hash command`.
 * `PKG_RELEASE` must be set before the `$(eval $(call KernelPackage,nat46))`
-  line (see `docs/BUILD.md`). The `-r9` package from this pin has **not been
-  built yet**: the artifact installed on the router is still `-r8` (`b750caa`).
+  line (see `docs/BUILD.md`). Historical note (2026-12-14): at the time of the
+  `51e27ad` merge, the `-r9` package from this 25.12.6 pin had **not been built
+  yet** and the artifact installed on the router was `-r8` (`b750caa`). Since
+  then the 25.12.6 / 6.12.112 build was produced as
+  `kmod-nat46-6.12.112.2026.12.22~9cf26317-r9` (historical; hashes in
+  `docs/BUILD.md` §4), superseded on 2026-12-22 by the **current** build
+  `kmod-nat46-6.12.122.2026.12.22~9cf26317-r10` on OpenWrt 25.12.7 / kernel
+  6.12.122 (see `docs/BUILD.md`, first section).
 * Remove any residual patches under `package/kernel/nat46/patches/` in the SDK:
   the pinned fork source at `51e27ad` already contains upstream fixes and all
   performance patches merged, so re-applying them would fail or double-apply.
-* Resulting package (after a `-r9` rebuild, not yet done):
-  `kmod-nat46-6.12.112.2026.12.14~51e27ad-r9.apk`. Installed and validated on
-  hardware is `-r8` (`b750caa`, 2026-12-13); see `docs/BUILD.md` §4 for hashes.
+* The 25.12.6 / `-r9` recipe above was for the historical 6.12.112 kernel;
+  the resulting package from that exact `51e27ad` pin
+  (`kmod-nat46-6.12.112.2026.12.14~51e27ad-r9.apk`) was never the installed
+  artifact (historically `-r8` `b750caa` on 2026-12-13, then `~9cf26317-r9`,
+  now `~9cf26317-r10`). See `docs/BUILD.md` for the current 25.12.7 build.

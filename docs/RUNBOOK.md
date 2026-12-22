@@ -1,25 +1,38 @@
-# Runbook — custom `kmod-nat46` on a GL-MT6000 (OpenWrt 25.12.6, stock kernel)
+# Runbook — custom `kmod-nat46` on a GL-MT6000 (OpenWrt 25.12.7, kernel 6.12.122)
 
-Context: GL.iNet GL-MT6000, OpenWrt 25.12.6, kernel `6.12.112`, MAP-T enabled (`map-wan6_4`),
-access from a workstation in the LAN via `ssh router` (alias for `root@192.168.1.1`). All facts
-below come from **read-only** inspection. This document is deployment guidance only — nothing here
-is executed by this repository.
+Context: GL.iNet GL-MT6000, OpenWrt `25.12.7 r33553-be3d18fc70`, kernel `6.12.122`,
+MAP-T enabled (`map-wan6_4`), access from a workstation in the LAN via `ssh router`
+(alias for `root@192.168.1.1`). All facts below come from **read-only** inspection.
+This document is deployment guidance only — nothing here is executed by this repository.
 
 Replace the example LAN address with your own if needed; `192.168.1.1` is used as the generic
 gateway/router address throughout.
 
 > **Status note (2026-12-22):** the current build
-> (`kmod-nat46-6.12.112.2026.12.22~9cf26317-r9`, see `docs/BUILD.md` §3–§4 and
-> `docs/UPSTREAM-SYNC.md`) **was installed permanently and validated on hardware on
-> 2026-12-22**: volatile load from `/tmp` succeeded (one staged run failed on an early ping and rolled back correctly; a clean staged run with the `f73c375` retry has not yet been redone), then permanent
-> `apk` install; netifd `config`/`insert` without errors; ping 1.1.1.1 and HTTPS
-> download OK; `/proc/net/nat46/control` shows `# fastpath wan map-wan6_4 eth1.101`;
-> no `BUG`/`WARNING`/`Oops`; `scripts/check-snapshot.sh` PASS on the router. The
-> pin/version facts in §1 below are a dated read-only snapshot (stock era) kept for
-> the rollback facts (stock hash, paths), which are unchanged. Keep the previous apk
-> (or the stock `.ko`/`.apk`) for rollback as in §4–§5; promote only via the staged
-> sequence in §3 (`scripts/staged-test.sh`, incl. the `f73c375` ping retry after
-> `wait_map_up` while fw4 reloads).
+> `kmod-nat46-6.12.122.2026.12.22~9cf26317-r10` (see `docs/BUILD.md`, first section) **was
+> installed permanently and validated on hardware on 2026-12-22** after upgrading the router
+> to OpenWrt 25.12.7 / kernel 6.12.122 via an ImageBuilder custom image (patch files already
+> in rootfs, stock `kmod-nat46-6.12.122.2026.12.14~14efd846-r1` at first boot): staged r10
+> load in RAM from `/tmp/modules/6.12.122/nat46-test.ko` (`LD_LIBRARY_PATH=/tmp insmod
+> nat46-test`), ~24 min soak (14:08:31 → 14:32:26) with real traffic PIA/WireGuard
+> (download/HTTPS) with
+> `# fastpath wan map-wan6_4 eth1.101` active, then `apk add --no-network` of r10 +
+> `20-nat46-singlepass` + reboot. Final checks: `/lib/modules/6.12.122/nat46.ko` sha256
+> `95da4fc324e33e8507d90b4f97ab6df8b9df5b405a2166532679de8bc3a096b3`, vermagic
+> `6.12.122 SMP mod_unload aarch64`, pin `kernel=6.12.122~d8fec27422a1f85c9ef6749beff86102-r1`
+> and `kmod-nat46><Q1e7wwxeVW/ig2CRKT1VK77cCtLrM=` in `/etc/apk/world`, MAP-T up,
+> binding active, 2 flowtables, `rps_cpus=e`, `rx-gro-list off`, `flow_offloading=1/1`
+> with patched fw4, SQM cake 285 Mbit, AGH/Tailscale/LuCI, no `BUG`/`WARNING`/`Oops`
+> (`scripts/check-snapshot.sh` PASSed on the earlier 25.12.6 / r9 install; for r10 pass
+> `EXPECTED_SHA256=95da4fc3…96b3` (current r10 ko) or the script arg `$1` — the default
+> expected hash is the old stock `bcf5e039`; `KVER` is auto-detected via `uname -r`
+> (override optional)). The §1 table below starts with the
+> current 25.12.7 facts and keeps the 25.12.6 / 6.12.112 (r9, stock era) read-only
+> snapshot as historical reference (r9 cannot be loaded on 6.12.122). Keep the stock
+> 6.12.122 `.ko`/`.apk` for rollback as in §4–§5; promote only via the staged sequence
+> in §3 (`scripts/staged-test.sh`, incl. the `f73c375` ping retry after `wait_map_up`
+> while fw4 reloads; `KVER` is auto-detected via `uname -r`, so only adapt `MOD_NAME`
+> for the staged filename and `EXPECTED_SHA256`/`EXPECTED_VERMAGIC` as needed).
 
 ---
 
@@ -34,6 +47,19 @@ gateway/router address throughout.
 ---
 
 ## 1. Verified facts (commands + expected results)
+
+Current state (25.12.7 / r10, verified 2026-12-22):
+
+| Fact | Command / source |
+|---|---|
+| `OpenWrt 25.12.7 r33553-be3d18fc70`, kernel `6.12.122`, `aarch64_cortex-a53`, model `GL.iNet GL-MT6000` | `ssh router 'cat /etc/os-release; uname -r; cat /tmp/sysinfo/model'` |
+| Installed package `kmod-nat46-6.12.122.2026.12.22~9cf26317-r10`; `/lib/modules/6.12.122/nat46.ko` **65736 bytes**, sha256 **`95da4fc324e33e8507d90b4f97ab6df8b9df5b405a2166532679de8bc3a096b3`**, `vermagic: 6.12.122 SMP mod_unload aarch64`, `depends: nf_defrag_ipv6` | `apk info kmod-nat46`, `sha256sum /lib/modules/6.12.122/nat46.ko`, `modinfo nat46` |
+| apk deps: `kernel=6.12.122~d8fec27422a1f85c9ef6749beff86102-r1`, `kmod-nf-conntrack6`; `/etc/apk/world` pins that kernel and `kmod-nat46><Q1e7wwxeVW/ig2CRKT1VK77cCtLrM=`; required by `map-7` — do **not** remove it | `/lib/apk/db/installed`, `/etc/apk/world`, `apk info --rdepends kmod-nat46` |
+| Stock 25.12.7 `.ko`: `/lib/modules/6.12.122/nat46.ko` **46672 bytes**, sha256 **`07c0393d7281b8a81956881e656d5908b0172c2537de08ba191a3f4c36f35af9`** (package `kmod-nat46-6.12.122.2026.12.14~14efd846-r1.apk`, sha `98e03e7976f10bc709a160b15b62b294cd4b96f037e7af0f264168aa670147fd`); saved in `/root/backup-flint/nat46.ko.stock-6.12.122` | `sha256sum /root/backup-flint/nat46.ko.stock-6.12.122`, `apk info -L kmod-nat46` |
+| `# fastpath wan map-wan6_4 eth1.101`; `nat46` loaded (`lsmod: nat46 45056 0`), `/proc/net/nat46/control` has `add/insert/config map-wan6_4` | `cat /proc/net/nat46/control`, `lsmod`, `ifstatus wan6_4` |
+
+Historical reference (dated 25.12.6 / 6.12.112 stock-era read-only snapshot, r9 era —
+kept for provenance; **not** the current kernel/module):
 
 | Fact | Command / source |
 |---|---|
@@ -59,7 +85,7 @@ gateway/router address throughout.
 ## 2. How `nat46` is loaded at boot
 
 1. `S10boot` calls `/sbin/kmodloader`, which reads `/etc/modules.d/` in numeric order and loads
-   `nat46` from `/lib/modules/6.12.112/nat46.ko` (entry `33-nat46`). This is **not** netifd: netifd
+   `nat46` from `/lib/modules/6.12.122/nat46.ko` (entry `33-nat46`). This is **not** netifd: netifd
    assumes `/proc/net/nat46/control` already exists.
 2. Only later (`S20network`) `wan6` (dhcpv6 on `eth1.101`) and its dynamic MAP interface `wan6_4`
    start; `map.sh` writes `add/config/insert ... > /proc/net/nat46/control` to create `map-wan6_4`.
@@ -81,24 +107,27 @@ automatically returns to stock.
 
 ```sh
 # 0) From the workstation: copy the custom .ko into a tmpfs module folder.
-#    On OpenWrt 25.12.6 /sbin/insmod is kmodloader and looks modules up BY NAME
+#    On OpenWrt 25.12.7 /sbin/insmod is kmodloader and looks modules up BY NAME
 #    under /lib/modules/<version>/: `insmod /tmp/nat46.ko` fails with
 #    "Failed to find nat46". kmodloader builds its search folders from
-#    LD_LIBRARY_PATH, so a tmpfs load is:
-ssh router 'mkdir -p /tmp/modules/6.12.112'
-cat nat46-custom.ko | ssh router 'cat > /tmp/modules/6.12.112/nat46-custom.ko'
+#    LD_LIBRARY_PATH, so a tmpfs load is (r10's staged filename was nat46-test.ko):
+ssh router 'mkdir -p /tmp/modules/6.12.122'
+cat nat46-custom.ko | ssh router 'cat > /tmp/modules/6.12.122/nat46-custom.ko'
 
 # 1) Verify compatibility BEFORE loading it
-ssh router 'sha256sum /tmp/modules/6.12.112/nat46-custom.ko; grep -a -o "vermagic=6.12.112 SMP mod_unload aarch64" /tmp/modules/6.12.112/nat46-custom.ko'
-#    expected vermagic: 6.12.112 SMP mod_unload aarch64
-#    (modinfo on the router only resolves modules under /lib/modules)
+ssh router 'sha256sum /tmp/modules/6.12.122/nat46-custom.ko; grep -a -o "vermagic=6.12.122 SMP mod_unload aarch64" /tmp/modules/6.12.122/nat46-custom.ko'
+#    expected vermagic: 6.12.122 SMP mod_unload aarch64
+#    (modinfo on the router only resolves files under /lib/modules; BusyBox modinfo
+#    has no -F — for the on-disk module use
+#    `modinfo /lib/modules/6.12.122/nat46.ko | sed -n "s/^vermagic:[[:space:]]*//p"`,
+#    and for a tmpfs-staged file grep the embedded vermagic string as above)
 
 # 2) Bring the MAP-T datapath down BEFORE rmmod — one atomic sequence, never
 #    `ifdown wan6_4` (the dynamic interface); ifdown wan6 tears down wan6_4 too
 ssh router 'ifdown wan6; sleep 1; ls /sys/class/net/ | grep -q map-wan6_4 && echo del map-wan6_4 > /proc/net/nat46/control; lsmod | grep nat46; awk "/^nat46 /{print}" /proc/modules'
 
 # 3) Swap the module (if rmmod says "Module nat46 is in use": STOP, never rmmod -f)
-ssh router 'rmmod nat46 && LD_LIBRARY_PATH=/tmp insmod nat46-custom && rm -f /tmp/modules/6.12.112/nat46-custom.ko && lsmod | grep nat46'
+ssh router 'rmmod nat46 && LD_LIBRARY_PATH=/tmp insmod nat46-custom && rm -f /tmp/modules/6.12.122/nat46-custom.ko && lsmod | grep nat46'
 #    The .ko is deleted from tmpfs straight away; the loaded module stays in RAM.
 
 # 4) Bring MAP-T back up (no `ifup wan6_4`: wan6 recreates it) and verify
@@ -107,7 +136,11 @@ ssh router 'ifup wan6; for i in $(seq 1 30); do ifstatus wan6_4 2>/dev/null | gr
 ```
 
 Functional test: real IPv4 traffic for **at least 15–30 min** (speedtest / download / ping) while
-monitoring `logread -f` and `dmesg -T | tail`. `scripts/staged-test.sh` automates this sequence
+monitoring `logread -f` and `dmesg -T | tail`. On the 25.12.7 / r10 staged run,
+`20-nat46-singlepass` was intentionally absent during the soak, so the fastpath binding was
+enabled manually via `/proc/net/nat46/control` and gated with
+`grep -q '# fastpath wan map-wan6_4 eth1.101'` (~24 min of real PIA/WireGuard
+traffic — download/HTTPS — 0 warnings). `scripts/staged-test.sh` automates the module sequence
 and is kmodloader-aware (the form in steps 0/3 below): it takes the custom module from
 `SRC_MODULE` (default `/root/nat46-backup/nat46.patched.ko`), stages it to
 `/tmp/modules/<kver>/nat46-custom.ko` (`MOD_NAME`), loads with
@@ -125,7 +158,8 @@ printer: it runs only the pre-flight sha256/vermagic checks on `SRC_MODULE` and 
 ### 3.2 Why a crash in this phase does not need a reflash
 
 * The custom `.ko` is in `/tmp` (tmpfs): it disappears on reboot.
-* `/lib/modules/6.12.112/nat46.ko` (stock) was never touched.
+* `/lib/modules/6.12.122/nat46.ko` (stock, or the persistent custom kmod on an already
+  upgraded device) was never touched.
 * `/etc/modules.d/33-nat46` names `nat46`, which resolves to the stock file at boot.
 * Therefore: panic → automatic reboot after 3 s (`kernel.panic=3`) → `kmodloader` reloads stock →
   SSH available. **No flashing.**
@@ -141,8 +175,8 @@ Without a reboot (if the session must be kept):
 ```sh
 ssh router 'ifdown wan6; sleep 1; echo del map-wan6_4 > /proc/net/nat46/control 2>/dev/null; rmmod nat46; insmod nat46; ifup wan6'
 #    Only `wan6` is touched (never the dynamic `wan6_4`); `insmod nat46` loads
-#    /lib/modules/6.12.112/nat46.ko **by name** — a path argument
-#    (`insmod /lib/modules/.../nat46.ko`) does not work under 25.12.6 kmodloader;
+#    /lib/modules/6.12.122/nat46.ko **by name** — a path argument
+#    (`insmod /lib/modules/.../nat46.ko`) does not work under 25.12.7 kmodloader;
 #    wan6 recreates wan6_4, no `ifup wan6_4`.
 ```
 
@@ -158,9 +192,9 @@ the interface down first. `lsmod` shows refcount 0 but `map-wan6_4` is created d
 ### 4.1 Go / no-go before `apk add`
 
 * The custom package must be named **`kmod-nat46`** and declare the **same kernel dependency**
-  `kernel=6.12.112~f0a7348f9cb959e1bf4d0447669b031e-r1`. Check with
+  `kernel=6.12.122~d8fec27422a1f85c9ef6749beff86102-r1`. Check with
   `apk info /root/nat46-backup/kmod-nat46-custom.apk` (or dump `.PKGINFO`).
-* It must contain the same three paths (`etc/modules.d/33-nat46`, `lib/modules/6.12.112/nat46.ko`,
+* It must contain the same three paths (`etc/modules.d/33-nat46`, `lib/modules/6.12.122/nat46.ko`,
   `lib/apk/packages/kmod-nat46.list`). A different name overriding the same files makes apk report a
   conflict → `--force-overwrite` would be a **no-go** until understood.
 * `modinfo` of the `.ko` inside the apk must show exactly the stock vermagic. `CONFIG_MODVERSIONS`
@@ -176,16 +210,21 @@ scp kmod-nat46-custom.apk router:/root/nat46-backup/kmod-nat46-custom.apk
 
 # On the router
 ssh router 'cp /etc/apk/world /root/nat46-backup/apk.world.pre-nat46; sync'
-ssh router 'apk add --allow-untrusted /root/nat46-backup/kmod-nat46-custom.apk'
-ssh router 'apk info kmod-nat46 | head -8; apk info -L kmod-nat46; sha256sum /lib/modules/6.12.112/nat46.ko'
+ssh router 'apk add --no-network --allow-untrusted /root/nat46-backup/kmod-nat46-custom.apk'
+ssh router 'apk info kmod-nat46 | head -8; apk info -L kmod-nat46; sha256sum /lib/modules/6.12.122/nat46.ko'
 ssh router 'sync; reboot'   # the in-memory module stays old until reboot/unload
 ```
 
 Notes:
 
 * Files land in the persistent overlay upperdir: file-level rollback is possible and fast.
-* `apk add` of a local file may add a hash identity pin in `/etc/apk/world` for non-repository
-  packages — another reason to keep the backup copy.
+* `apk add` of a local file adds a hash identity pin in `/etc/apk/world` for non-repository
+  packages — another reason to keep the backup copy (r10 created
+  `kmod-nat46><Q1e7wwxeVW/ig2CRKT1VK77cCtLrM=`). Do **not** copy the old 25.12.6 `world` back
+  after the upgrade: sysupgrade/ImageBuilder recreates it with `kernel=6.12.122~d8fec274…-r1`.
+* On 2026-12-22 the r10 persistence step used `apk add --no-network --allow-untrusted --no-cache`
+  from `/root/backup-flint/`, verified version/vermagic/hash/pin, and only then installed
+  `/etc/hotplug.d/iface/20-nat46-singlepass` (755) and rebooted.
 * `kmod-nat46` is required by `map-7`: **never** `apk del kmod-nat46`.
 * After reboot verify: `lsmod | grep nat46`, `ifstatus wan6_4`, `cat /proc/net/nat46/control` and real
   traffic.
@@ -199,14 +238,16 @@ to a LAN port with a static address such as `192.168.1.2/24` (see §7).
 
 ### R1 — file-level + reboot (**recommended**, ~30–60 s)
 
-1. Verify the backup first:
+1. Verify the stock 25.12.7 backup first (on the 2026-12-22 device it was saved by the
+   staged-test step as `/root/backup-flint/nat46.ko.stock-6.12.122`):
    ```sh
-   ssh router 'ls -l /root/nat46-backup/nat46.ko.stock; sha256sum /root/nat46-backup/nat46.ko.stock'
-   # must print bcf5e0392d856465c54d40ef539c390bd659775e14d14fa5d50e2b081d33dee6
+   ssh router 'ls -l /root/backup-flint/nat46.ko.stock-6.12.122; sha256sum /root/backup-flint/nat46.ko.stock-6.12.122'
+   # must print 07c0393d7281b8a81956881e656d5908b0172c2537de08ba191a3f4c36f35af9
    ```
+   The 25.12.6 stock hash `bcf5e039…3dee6` and r9 `.ko` are **not** loadable on 6.12.122.
 2. Replace the boot-time module:
    ```sh
-   ssh router 'cp -f /root/nat46-backup/nat46.ko.stock /lib/modules/6.12.112/nat46.ko && sha256sum /lib/modules/6.12.112/nat46.ko && sync'
+   ssh router 'cp -f /root/backup-flint/nat46.ko.stock-6.12.122 /lib/modules/6.12.122/nat46.ko && sha256sum /lib/modules/6.12.122/nat46.ko && sync'
    ```
 3. Reboot (needed to reload the module in memory):
    ```sh
@@ -232,10 +273,15 @@ ssh router 'ifdown wan6; sleep 1; echo del map-wan6_4 > /proc/net/nat46/control 
 ### R2 — reinstall the stock package from a local file (~1 min + reboot)
 
 ```sh
-ssh router 'ls -l /root/nat46-backup/kmod-nat46-stock-r1.apk'
-ssh router 'apk add --allow-untrusted --force-reinstall /root/nat46-backup/kmod-nat46-stock-r1.apk'
-ssh router 'apk info kmod-nat46 | head -5; sha256sum /lib/modules/6.12.112/nat46.ko; sync; reboot'
+# stock 25.12.7: kmod-nat46-6.12.122.2026.12.14~14efd846-r1.apk
+# (sha256 98e03e7976f10bc709a160b15b62b294cd4b96f037e7af0f264168aa670147fd)
+ssh router 'ls -l /root/backup-flint/kmod-nat46-6.12.122.2026.12.14~14efd846-r1-stock.apk'
+ssh router 'apk add --no-network --allow-untrusted --force-reinstall /root/backup-flint/kmod-nat46-6.12.122.2026.12.14~14efd846-r1-stock.apk'
+ssh router 'apk info kmod-nat46 | head -5; sha256sum /lib/modules/6.12.122/nat46.ko; sync; reboot'
 ```
+
+If downgrading to the historical 25.12.6 / r9 setup is needed, use the offline 25.12.6
+recovery bundle/image rather than mixing 6.12.112 modules with the 6.12.122 kernel.
 
 On apk 3.0.5 there is no `--allow-downgrade`; use `--force-reinstall`. If apk still refuses the
 lower version, apply R1 (sufficient for boot) and fix the apk database when internet returns. If the
@@ -266,7 +312,7 @@ and apply R1/R2. No reflash needed.
 
 ### 6.2 OpenWrt failsafe — procedure and uncertainties
 
-Generic procedure (OpenWrt wiki + `lib/preinit/` of v25.12.6):
+Generic procedure (OpenWrt wiki + `lib/preinit/` of v25.12.6; not re-verified on 25.12.7):
 
 1. Workstation with static `192.168.1.2/24`, cable to a LAN port (use LAN2–5; LAN1 is "special" and
    reports are contradictory).
@@ -280,8 +326,8 @@ Generic procedure (OpenWrt wiki + `lib/preinit/` of v25.12.6):
    persistent overlay is not mounted yet (`run_failsafe_hook` is registered before `do_mount_root`):
    ```sh
    mount_root
-   cp -f /root/nat46-backup/nat46.ko.stock /lib/modules/6.12.112/nat46.ko
-   sha256sum /lib/modules/6.12.112/nat46.ko
+   cp -f /root/backup-flint/nat46.ko.stock-6.12.122 /lib/modules/6.12.122/nat46.ko
+   sha256sum /lib/modules/6.12.122/nat46.ko
    sync
    reboot -f
    ```
@@ -297,10 +343,12 @@ Generic procedure (OpenWrt wiki + `lib/preinit/` of v25.12.6):
 Documented by GL.iNet ([debrick](https://docs.gl-inet.com/router/en/4/faq/debrick/)):
 
 1. Download first, on the workstation:
-   `openwrt-25.12.6-mediatek-filogic-glinet_gl-mt6000-squashfs-sysupgrade.bin`, SHA256
-   `a25a05977027deae000b10b025b75ed3e9c12a4b7d42ae57e8d5a8a01949365810350` (31.3 MB),
-   from the [official directory](https://downloads.openwrt.org/releases/25.12.6/targets/mediatek/filogic/).
-   **Use sysupgrade, not factory.bin.**
+   `openwrt-25.12.7-mediatek-filogic-glinet_gl-mt6000-squashfs-sysupgrade.bin`, SHA256
+   `2180274ef7b12005883142f2771b8d6db4e2fcfbe283b9c6af97534e30dd2d5e` (10.6 MB),
+   from the [official directory](https://downloads.openwrt.org/releases/25.12.7/targets/mediatek/filogic/).
+   **Use sysupgrade, not factory.bin.** (For the historical 25.12.6 recovery image, SHA256
+   `a25a05977027deae000b10b025b75ed3e9c12a4b7d42ae57e8d5a8a01949365810350`,
+   see the offline recovery bundle.)
 2. Workstation with static `192.168.1.2/24`, cable to LAN2/3/4 (not LAN1), VPN disabled.
 3. Power off; hold Reset while powering on; release when the blue LED blinks 6 times and turns
    steady white.
@@ -330,15 +378,18 @@ image replaced by an incompatible file.
    module — pass `EXPECTED_SHA256=<custom>`/`$1` after a persistent install), loaded +
    vermagic, complete fw4 fragment, `rx-gro-list off` on `GRO_DEVS` (default `eth1`; `""`
    skips), and the single-pass binding via the `# fastpath wan …`/`# fastpath none` line in
-   `/proc/net/nat46/control` (r9 prints that line, so no `SKIP_BINDING=1` is needed;
+   `/proc/net/nat46/control` (r10 prints that line, so no `SKIP_BINDING=1` is needed;
    reserve `SKIP_BINDING=1` for kernels without the line, e.g. stock).
-3. **Stock `.ko`**: `ssh router 'cp /lib/modules/6.12.112/nat46.ko /root/nat46-backup/nat46.ko.stock; sha256sum /root/nat46-backup/nat46.ko.stock'`
-   → must be `bcf5e0…3dee6`; also copy it to the workstation.
-4. **Stock `.apk`**: download with internet from the official kmods feed and copy to both sides.
-5. **Recovery image**: official 25.12.6 sysupgrade (SHA256 `a25a05…0350`) on the workstation and,
-   ideally, in `/root/nat46-backup/`.
-6. **Compatibility check of the custom build**: vermagic `6.12.112 SMP mod_unload aarch64`,
-   `depends: nf_defrag_ipv6`, `.PKGINFO` kernel dependency `6.12.112~f0a7348f…`.
+3. **Stock `.ko`** (before installing r10, from the first boot of the 25.12.7 custom image):
+   `ssh router 'cp /lib/modules/6.12.122/nat46.ko /root/backup-flint/nat46.ko.stock-6.12.122; sha256sum /root/backup-flint/nat46.ko.stock-6.12.122'`
+   → must be `07c0393d…35af9`; also copy it to the workstation.
+4. **Stock `.apk`**: `kmod-nat46-6.12.122.2026.12.14~14efd846-r1-stock.apk` (sha
+   `98e03e79…47fd`) from the 25.12.7 kmods feed and copy to both sides.
+5. **Recovery image**: official 25.12.7 sysupgrade (SHA256 `2180274e…d2d5e`) on the workstation
+   and, ideally, in `/root/backup-flint/`.
+6. **Compatibility check of the custom build**: vermagic `6.12.122 SMP mod_unload aarch64`,
+   `depends: nf_defrag_ipv6`, `.PKGINFO` kernel dependency `6.12.122~d8fec274…`, and
+   `/lib/modules/6.12.122/nat46.ko` sha `95da4fc3…96b3` for r10.
 7. **Physical access**: stay near the router with the Reset button reachable. Serial/UART if
    available (on this board it requires soldering: optional, not mandatory).
 8. **Plan B LAN**: cable to LAN2/3/4, static `192.168.1.2/24`, no VPN on the workstation for the
@@ -360,7 +411,7 @@ image replaced by an incompatible file.
 
 * **Never** `insmod`/`rmmod` hot without first bringing down `wan6` (which tears down the dynamic `wan6_4`) and deleting the MAP device.
 * **Never** use `rmmod -f`: if the module is in use, stop and inspect `/proc/net/nat46/control`.
-* **Never** overwrite `/lib/modules/6.12.112/nat46.ko` before the staged test succeeds: you lose the
+* **Never** overwrite `/lib/modules/6.12.122/nat46.ko` before the staged test succeeds: you lose the
   safe-boot guarantee provided by `/tmp`.
 * **Never** run `apk upgrade` or install other kmods while a custom kmod is present: the kernel pin
   and per-vermagic feeds can create a mismatch ([issue #16808](https://github.com/openwrt/openwrt/issues/16808)).
@@ -372,13 +423,16 @@ image replaced by an incompatible file.
 
 ## 9. Sources
 
-* Read-only inspections of the target, 2026-12-10 (commands in §1).
+* Read-only inspections of the target, 2026-12-10 (historical 25.12.6 snapshot in §1) and
+  the 25.12.7 / r10 upgrade + validation on 2026-12-22 (current facts in §1, plus
+  `docs/BUILD.md` and `docs/BENCHMARKS.md`).
 * [OpenWrt nat46 Makefile (AutoLoad 33)](https://git.openwrt.org/openwrt/openwrt/tree/?path=package%2Fkernel%2Fnat46%2FMakefile)
   and [nat46-module.c](https://raw.githubusercontent.com/ayourtch/nat46/master/nat46/modules/nat46-module.c).
 * [OpenWrt v25.12.6 preinit scripts](https://github.com/openwrt/openwrt/tree/v25.12.6/package/base-files/files/lib/preinit).
 * [OpenWrt issue #17982 — failsafe on GL-MT6000](https://github.com/openwrt/openwrt/issues/17982).
 * [GL.iNet debrick / U-Boot web recovery](https://docs.gl-inet.com/router/en/4/faq/debrick/).
-* [OpenWrt 25.12.6 mediatek/filogic files and hashes](https://downloads.openwrt.org/releases/25.12.6/targets/mediatek/filogic/).
+* [OpenWrt 25.12.7 mediatek/filogic files and hashes](https://downloads.openwrt.org/releases/25.12.7/targets/mediatek/filogic/)
+  and [OpenWrt 25.12.6 mediatek/filogic files and hashes (historical)](https://downloads.openwrt.org/releases/25.12.6/targets/mediatek/filogic/).
 * [Forum: apk/kmod vermagic mismatch](https://forum.openwrt.org/t/snapshot-apk-apk-upgrade-installs-kmods-that-do-not-match-the-running-kernel/255326),
   [apk force-reinstall](https://forum.openwrt.org/t/apk-equivalent-to-opkg-force-reinstall-apk-fix-is-not-working/221065),
   [kmod dependency FAQ](https://openwrt.org/faq/cannot_satisfy_dependencies).

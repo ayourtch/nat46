@@ -1,9 +1,10 @@
 # Benchmarks — stock vs patched nat46
 
-All measurements were taken on the same GL-MT6000 running OpenWrt 25.12.6 / kernel 6.12.112 with
-MAP-T (`map-wan6_4`). No benchmark was run from this repository; the raw samples live outside the
-repo and are summarised here, and **none of the numbers below is recomputed by a script in CI**
-(CI runs the unit/KVM models, not these rigs).
+All measurements were taken on the same GL-MT6000 with MAP-T (`map-wan6_4`): historical
+sections on OpenWrt 25.12.6 / kernel 6.12.112, and the newest section (2026-12-22 r10) on
+OpenWrt 25.12.7 / kernel 6.12.122. No benchmark was run from this repository; the raw
+samples live outside the repo and are summarised here, and **none of the numbers below is
+recomputed by a script in CI** (CI runs the unit/KVM models, not these rigs).
 
 **Wire vs payload — read this first.** Sections are labelled by the byte basis of their
 core-s/GB denominator, and the bases are **not interchangeable**: the paired line-rate test
@@ -298,10 +299,10 @@ byte), so the block means were re-checked with a fixed-rate test (5 streams, `--
 blocks were rate and batch artifacts, not a module effect.
 
 
-## 2026-12-22: paired benchmark on the current build (r9), SQM A/B
+## 2026-12-22: paired benchmark on the historical r9 build (25.12.6 / 6.12.112), SQM A/B
 
 Live validation of the r9 build installed permanently on the GL-MT6000 (OpenWrt
-25.12.6, kernel 6.12.112, MAP-T Sky Italy). Method, same shape as the paired rig:
+25.12.6, kernel 6.12.112, MAP-T Sky Italy; same module sources as the later r10). Method, same shape as the paired rig:
 8 parallel HTTPS streams to an Ookla server (`/download?size=2000000000`), 12 s/run,
 warmup run discarded, sampler at 1 Hz on the router (`/proc/stat` + `eth1`
 rx_bytes), order alternated AB/BA within each pair, core-s/GB computed only over
@@ -320,7 +321,7 @@ restored qdisc) in the final and combined fastpath runs, and toggled in the SQM 
 | SQM A/B, fastpath ON fixed (SQM ON vs OFF; pool: 6+6 pairs, two sessions) | 12 | SQM ON 6.85 | SQM OFF 6.56 | +0.30 ± 0.22 | **+4.5 % cost of SQM** |
 | Fastpath A/B with SQM OFF | 4 | 6.29 | 7.59 | −1.31 ± 0.61 | −17.2 % |
 
-Reading: the fastpath effect is confirmed on the current build (−9.5 % final
+Reading: the fastpath effect is confirmed on the r9 build (−9.5 % final
 artefact, −10.7 % combined). Part of the gap to the old single observation is
 explained (SQM ~0.30 where applicable — see the historical note below); the
 residue is unexplained (session/background noise). These rows are wire-based
@@ -341,7 +342,7 @@ reading 6.46-6.91 and today's 12 s x n=8-14 pairs. SQM timing is ambiguous for
 that burst: the SQM config was already `enabled=1` from 2026-12-12 22:55
 (snapshot), so the 5.57 may already include cake (SQM explaining ~0 of that gap),
 whereas the 2026-12-12 18:45 2x2 table (5.63-5.89) was taken with SQM still OFF.
-Today the previous build with SQM ON (~6.97) is close to the current build
+Today the previous build with SQM ON (~6.97) is close to the r9 build
 (~6.82), so the module is not the cause. Indicative decomposition of the gap
 to 5.57: SQM 0-0.30, short-burst/session variance 0.4-0.9, endpoint/rate/GRO
 0.1-0.2, background at most +/-0.15 (idle 0.024 vs 0.04 core), two `tcpdump`
@@ -351,16 +352,95 @@ residue 0-0.4. At parity SQM OFF today (6.29) vs the 2x2 SQM-OFF values
 bound from one session, not a baseline: the robust baselines are today's paired
 6.29 (SQM OFF) / 6.82 (SQM ON), fastpath ON.
 
+## 2026-12-22: r10 on OpenWrt 25.12.7 / kernel 6.12.122 (absolute, SQM ON)
+
+Hardware validation of the **current** build `kmod-nat46-6.12.122.2026.12.22~9cf26317-r10`
+(`/lib/modules/6.12.122/nat46.ko`, 65736 B, sha256
+`95da4fc324e33e8507d90b4f97ab6df8b9df5b405a2166532679de8bc3a096b3`), measured
+2026-12-22 14:40–14:48 CET on the GL-MT6000 running OpenWrt `25.12.7 r33553-be3d18fc70` /
+kernel `6.12.122`. Router state was identical before and after: `# fastpath wan map-wan6_4
+eth1.101`, SQM **ON** (cake `285Mbit` on `eth1`) for all three series,
+`flow_offloading=1`/`flow_offloading_hw=1` with the patched fw4 ruleset excluding
+`map-wan6_4`, flowtables `ft {eth1, lan1..5, phy0-ap0, phy1-ap0} flags offload` and
+`ft46 {br-lan, map-wan6_4}`, `rps_cpus=e`, `rx-gro-list off`, `packet_steering=2`,
+`nf_flowtable_tcp_timeout=30`. Network idle before/during the test (2 s `eth1` check:
+RX 0.057 Mbps, TX 0.049 Mbps).
+
+**Method (external harness, outside this repo):** `benchmarks/2026-12-22-25.12.7-r10/bench.py`
++ `analyze.py` in the operator's workspace (`NOTES.md` and `summary.json` there). Test host:
+Fedora, `enp4s0` `192.168.1.5`, `disable_ipv6=1` — all traffic is IPv4 MAP-T (`curl -4`).
+* Download: 8 parallel streams (n=10) or 1 stream (n=5) to Ookla Sky 50955
+  `https://server-50955.prod.hosts.ooklaserver.net:8080/download?size=2000000000`,
+  `curl -4 -s -o /dev/null --connect-timeout 5 --max-time 12`, 12 s/run.
+* Upload: 4 parallel streams (n=6) `curl -4 -T <256 MB payload>` to
+  `https://speed.cloudflare.com/__up`, 12 s/run, with cake 285M ON.
+* 1 warmup run (6 s) discarded per series; 1 Hz SSH sampler on the router recording
+  `date +%s`, `cpu0..3` from `/proc/stat` and `eth1` `rx_bytes`/`tx_bytes`, started 2 s
+  before the traffic and stopped at the end of the curls. `HZ=100`;
+  `busy_jiffies = sum(first 9 /proc/stat fields) - idle - iowait` over the four cores.
+* Steady-state windows: `eth1` RX > 500 Mbps for download, `eth1` TX > 100 Mbps for
+  upload (fallback at 300 Mbps defined but **not used**); typically 11/13 intervals per
+  12 s run (10/13 in two download8 runs). First 1–2 intervals (slow-start/setup) and
+  the last (curl teardown) are excluded; metrics describe steady state, not the whole run.
+* Metrics: `wire_mbps` = mean of selected `Δbytes*8/dt/1e6` on `eth1`; `payload_mbps` =
+  `sum(curl size_download|size_upload)*8/12/1e6`; `cores_avg` = `cpu_s/selected_duration`;
+  `peak_1s_core` = `max(cpu_s_i/dt_i)`; `core_s_per_gb_wire` = `cpu_s/(GB wire eth1)`;
+  `core/Gbps` = `cores_avg*1000/wire_mbps` = `core_s_per_gb_wire*0.125` (both formulas
+  agreed on every run); `core_s_per_gb_payload` = `cpu_s/(GB payload*selected_duration/12)`
+  (payload allocated proportionally to the selected intervals). All rows are
+  **wire-based** unless labelled payload.
+
+| Test (SQM cake ON) | wire Mbps (eth1) | payload Mbps | core mean | peak 1 s (core) | **core-s/GB wire** | core/Gbps | core-s/GB payload | n |
+|---|---|---|---|---|---|---|---|---:|
+| **Download 8 stream** | **965.41 ± 4.07** [958.37..971.62] | 886.64 ± 3.47 [881.40..891.79] | **0.84 ± 0.02** [0.80..0.88] | **1.00 ± 0.06** [0.89..1.06] | **6.94 ± 0.17** [6.60..7.26] | **0.87 ± 0.02** [0.82..0.91] | 7.55 ± 0.19 [7.18..7.92] | 10 |
+| **Download 1 stream** | **739.46 ± 131.39** [547.01..843.81] | 676.16 ± 120.39 [497.91..777.49] | **0.97 ± 0.14** [0.78..1.12] | **1.16 ± 0.24** [0.88..1.54] | **10.56 ± 0.50** [9.98..11.35] | **1.32 ± 0.06** [1.25..1.42] | 11.55 ± 0.57 [10.89..12.47] | 5 |
+| **Upload 4 stream (cake ON)** | **264.72 ± 11.47** [245.38..276.38] | 245.93 ± 6.52 [238.42..254.28] | **0.60 ± 0.05** [0.54..0.66] | **0.80 ± 0.11** [0.64..0.97] | **18.26 ± 0.89** [16.79..19.20] | **2.27 ± 0.12** [2.10..2.40] | 19.53 ± 1.27 [18.01..20.89] | 6 |
+
+**Idle** (29 intervals / 30 s, no test traffic): **0.041 core** mean, **0.13 core** peak
+(per-core: cpu0 0.48 %, cpu1 1.26 %, cpu2 1.69 %, cpu3 0.65 %).
+
+Per-core busy % (mean ± sd over the runs):
+
+| Test | cpu0 | cpu1 | cpu2 | cpu3 |
+|---|---|---|---|---|
+| Download 8 | 38.6 ± 0.9 % | 19.2 ± 3.3 % | 12.0 ± 4.1 % | 13.5 ± 3.1 % |
+| Download 1 | 37.7 ± 4.2 % | 33.3 ± 21.1 % | 9.0 ± 8.4 % | 16.2 ± 13.5 % |
+| Upload 4 | 15.4 ± 1.5 % | 18.8 ± 9.7 % | 13.3 ± 7.5 % | 13.0 ± 4.9 % |
+
+**Comparison with previous figures** (all core-s/GB wire):
+
+| Reference | Previous | r10 (25.12.7 / 6.12.122) | Delta / reading |
+|---|---|---|---|
+| r9 on 6.12.112, binding ON + SQM ON, 8 stream, 12 s, 8 A/B pairs | 6.82 @ ~964.7 wire / ~885.7 payload | **6.94 ± 0.17 @ 965.4 / 886.6** (n=10) | +0.12 (+1.8 %, within ~1 sd: **parity** in the noise) |
+| r9 SQM ON vs OFF, 8 stream | 6.85 ON / 6.56 OFF (Δ +0.30 ± 0.22) | 6.94 with cake ON | consistent with the SQM-ON branch |
+| r8 on 6.12.112, upload 4 stream (cake ON) | 278 Mbps / 0.74 core / 21.4 | **264.7 Mbps / 0.60 core / 18.26** | −4.8 % rate, −19 % core, −14.7 % core-s/GB; **indicative only**, different offload configuration (`flow_offloading=1/1` + patched fw4 today), not a controlled A/B |
+| 2026-12-12, IPv6 8 stream + HW offload | 0.18–0.29 | 6.94 (MAP-T software) | MAP-T remains on CPU, expected |
+
+**Limits:** no IPv6 test from the PC (`net.ipv6.conf.enp4s0.disable_ipv6=1`); all runs are
+IPv4 MAP-T via `curl -4`. Upload includes cake 285 Mbit (production config), so 18.26
+core-s/GB is the cost of SQM + MAP-T upload, not MAP-T alone; wire/payload ratio ~1.077
+(265/246 Mbps) is encapsulation overhead (IPv6/UDP MAP-T + VLAN + L2). Shared real line:
+the 1-stream rate declined across the 5 runs (`837.7, 810.0, 843.8, 658.8, 547.0 Mbps`
+wire) while core-s/GB rose from 9.98 to 11.35 (fixed per-packet cost at lower rate), so
+the 131 Mbps sd reflects line/endpoint variability, not a configuration change (state
+verified identical before/after). `HZ=100` gives 0.01 core-s granularity per 1 s interval;
+steady-state window selection excludes setup/teardown; `curl --max-time 12` may end
+fractions of a second from the sampler, so `payload_mbps` uses the nominal 12 s;
+Cloudflare `__up` with `-T` reports nonzero `size_upload` even on curl rc 28 (time limit),
+verified on all six upload runs.
+
 ## Reproducing the measurement
 
 `scripts/bench.sh` (now using `scripts/sampler-v2.sh` + `scripts/parse-core-s.py`, bytes
-measured from curl's own counters) and `scripts/bench-paired.sh` are the current rigs; point
+measured from curl's own counters) and `scripts/bench-paired.sh` are the in-repo rigs; point
 them at your own router and endpoints, use the same window length for both variants, and
 compute core-s/GB from `/proc/stat` deltas with the kernel's actual `CONFIG_HZ`. State the
 byte basis (wire vs payload) with every number. Do not compare numbers from different
-endpoints or different window lengths. The historical single-flow rigs behind the rows above
-(`singleflow-v4.sh` shape) are **not** in this repo; their raw output is outside it and is
-not regenerated by CI.
+endpoints or different window lengths. The 2026-12-22 r10 absolute benchmark used a separate
+external harness (`benchmarks/2026-12-22-25.12.7-r10/bench.py` + `analyze.py`, with
+`NOTES.md`, `summary.json` and raw `.sam` samples); the historical single-flow rigs behind
+the older rows (`singleflow-v4.sh` shape) are **not** in this repo. None of these external
+raw outputs is regenerated by CI.
 
 For the GSO single-flow rows, reproduce the same shape: start the `/proc/stat` sampler on the
 router, wait ~2 s of pre-roll, run one `curl -4` TCP download for ~12 s from an unthrottled

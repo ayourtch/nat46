@@ -19,8 +19,8 @@ P5 alone is historical and not confirmed** by this paired test (block-ordered ru
 confounded by a monotonic time trend); do not cite it as the P5 result. Full tables and
 the wire/payload labelling are in [BENCHMARKS.md](BENCHMARKS.md).
 
-On the validated target (OpenWrt 25.12.6 / mediatek-filogic, kernel 6.12.112, MAP-T 1:1
-with `map-wan6_4` on the `eth1.101` underlay, r5 battery 2026-12-12), single-flow IPv4
+On the historical validation target (OpenWrt 25.12.6 / mediatek-filogic, kernel 6.12.112,
+MAP-T 1:1 with `map-wan6_4` on the `eth1.101` underlay, r5 battery 2026-12-12), single-flow IPv4
 download with the binding on measured 8.9 ± 1.1 core-s/GB vs 10.2 ± 0.9 off (87 % of one
 core both arms) against 18.7 ± 1.5 for verified pure stock; multi-stream (4 connections,
 binding on) measured 873 ± 28 Mbps at 9.2 ± 0.7 core-s/GB. Those single-flow rows are
@@ -32,13 +32,25 @@ POST_ROUTING — see the explicit netfilter scope under [Hook
 placement](#hook-placement) — `dev_queue_xmit` on the MAP device and the backlog
 round-trip) for plain non-GSO packets; GSO superpackets take the P6 path in the same hook.
 
-> **Branch status (`fix/nat46-robustness`):** the robustness fixes described below
-> (netfilter-scope guarantees, local-destination exclusion, binding hardening, `/proc`
-> status and error propagation) are in commits `22a3d4e`/`5f41cdc`/`f73c375` and were
-> **validated live on 2026-12-22** as r9 (`kmod-nat46-…~9cf26317-r9`, installed
-> permanently on the GL-MT6000), for the paths exercised (see Limits): volatile swap, netifd `config`/`insert`,
-> `# fastpath wan map-wan6_4 eth1.101`, error propagation, ping/HTTPS download, paired
-> benchmark (see BENCHMARKS/ROBUSTNESS-TODO). The longer robustness suite stays open.
+> **Branch status (`fix/nat46-robustness`, current as of 2026-12-22):** the robustness
+> fixes described below (netfilter-scope guarantees, local-destination exclusion,
+> binding hardening, `/proc` status and error propagation) are in commits
+> `22a3d4e`/`5f41cdc`/`f73c375` and the **currently installed build is r10** on
+> OpenWrt 25.12.7 / kernel 6.12.122 (`kmod-nat46-6.12.122.2026.12.22~9cf26317-r10`,
+> `/lib/modules/6.12.122/nat46.ko` sha256
+> `95da4fc324e33e8507d90b4f97ab6df8b9df5b405a2166532679de8bc3a096b3`), rebuilt from
+> the **same module sources** as the earlier r9 on 25.12.6 / 6.12.112 (see
+> `docs/BUILD.md`). On 2026-12-22, r10 was **validated live** for the paths exercised
+> (see Limits): staged RAM load from `/tmp/modules/6.12.122` (`LD_LIBRARY_PATH=/tmp
+> insmod nat46-test`), ~24 min soak (14:08:31 → 14:32:26) with real traffic
+> PIA/WireGuard (download/HTTPS)
+> and `# fastpath wan map-wan6_4 eth1.101` active, `apk add --no-network` + reboot,
+> netifd `config`/`insert`, final state checks and the absolute benchmark (6.94 ± 0.17
+> core-s/GB wire @ 965.41 ± 4.07 Mbps, parity with r9). On the historical r9 /
+> 25.12.6 install, volatile swap with automatic rollback, `/proc` error propagation
+> (wrong-underlay `wan`, unknown command, non-existent device remove, idempotent
+> `nowan`), ping/HTTPS download and the paired/SQM benchmarks were also validated.
+> The longer robustness suite stays open (see `docs/ROBUSTNESS-TODO.md`).
 
 ## How it works
 
@@ -211,7 +223,9 @@ of this patch.
   (`nf_defrag_ipv6_hooks.c` registers `NF_IP6_PRI_CONNTRACK_DEFRAG`;
   the UAPI header defines it as −400, raw −300, conntrack −200). The
   −250 hook therefore runs after defrag and raw, before conntrack.
-* **Exported symbols**: verified in the 6.12.112 SDK `Module.symvers`
+* **Exported symbols**: verified in the 6.12.112 SDK `Module.symvers` (historical r9 build;
+  for the current r10 on 6.12.122, all 71 undefined symbols matched `Module.symvers` with
+  identical CRCs — see `docs/BUILD.md`)
   — `netif_receive_skb` (`EXPORT_SYMBOL`),
   `nf_defrag_ipv6_enable/disable` (`EXPORT_SYMBOL_GPL`, from the
   `nf_defrag_ipv6` module nat46 already depends on), plus the GPL
@@ -233,10 +247,11 @@ of this patch.
   MAP-domain traffic must be re-audited before binding, and `nowan`
   remains the kill switch.
 
-## Build and staged validation
+## Build and staged validation (historical r5 build, 25.12.6 SDK)
 
 Built in the OpenWrt 25.12.6 SDK (`mediatek/filogic`), `EXIT=0`, zero
-warnings on the nat46 sources:
+warnings on the nat46 sources (for the current 25.12.7 / r10 build and hashes,
+see `docs/BUILD.md`, first section):
 
 | Artifact | Value |
 |---|---|
@@ -274,11 +289,14 @@ are in [BENCHMARKS.md](BENCHMARKS.md).
   IPv6 re-enabled on the LAN. See [ROBUSTNESS-TODO.md](ROBUSTNESS-TODO.md)
   for the objective and pass criterion of each.
 * **Branch fixes — live coverage (2026-12-22) and remaining gaps:** on hardware as r9
-  only the paths actually exercised were validated: permanent install, netifd
-  `config`/`insert`, the `/proc` `# fastpath …` status line and error propagation
+  (25.12.6 / 6.12.112, historical) the paths actually exercised were: permanent install,
+  netifd `config`/`insert`, the `/proc` `# fastpath …` status line and error propagation
   (wrong-underlay `wan` rc 1 preserving the binding, unknown command rc 1, removing a
   non-existent device rc 1 without crash, idempotent `nowan` rc 0), ping/HTTPS
-  download and the paired benchmark. **Not** verified on hardware (still listed as
+  download and the paired benchmark; as r10 (25.12.7 / 6.12.122, current, same sources)
+  the staged RAM load + ~24 min real-traffic soak (PIA/WireGuard), `apk add --no-network`, reboot,
+  `# fastpath wan map-wan6_4 eth1.101`, final checks and the absolute benchmark.
+  **Not** verified on hardware (still listed as
   to-verify in ROBUSTNESS-TODO): the local-destination exclusion, `-EBUSY` on a
   second binding, and rename handling. Also still open: external port-forward,
   long soak, RPS, ICMPv6 errors, fragments, IPv6-on-LAN, DNAT/MAC/DNS end-to-end.
@@ -318,6 +336,8 @@ block-ordered comparisons (CLI: 12.93 / 12.43 / 11.61; 4 streams:
 regardless of the variant, because of a monotonic time trend. Only
 the paired design is used.
 
-Decision (historical, at the time): adopted in that build series; the currently installed build is r9 (see the branch-status note at the top). The GSO-specific robustness
+Decision (historical, at the time): adopted in that build series; the currently installed
+build is **r10 on OpenWrt 25.12.7 / kernel 6.12.122 (2026-12-22)**, built from the same
+module sources as r9 (see the branch-status note at the top and `docs/BUILD.md`). The GSO-specific robustness
 cases (aggregates under bind/unbind, ECN, DNAT, RPS, MSS boundary)
 are in [ROBUSTNESS-TODO.md](ROBUSTNESS-TODO.md).

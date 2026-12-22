@@ -1,14 +1,26 @@
 # Upstream sync — 2026-12-13 (updated for the robustness branch)
 
-> **Current state (2026-12-22):** the r9 build
-> (`kmod-nat46-6.12.112.2026.12.22~9cf26317-r9`) is **installed permanently and validated on
-> hardware** (GL-MT6000, OpenWrt 25.12.6, kernel 6.12.112): volatile swap from `/tmp`
-> (a staged run that failed on an early ping rolled back correctly), permanent `apk` install, netifd `config`/`insert`, `/proc` `# fastpath …` line,
-> error propagation, ping, HTTPS download, paired benchmark — no `BUG`/`WARNING`/`Oops`.
-> It carries the `fix/nat46-robustness` commits `22a3d4e` (review fixes), `5f41cdc` (`/proc`
-> parser) and `f73c375` (staged-test ping retry). Still open are the items in
-> `docs/ROBUSTNESS-TODO.md` (KVM/QEMU, external port-forward, long soak, RPS, ICMPv6
-> errors, fragments, IPv6-on-LAN, DNAT/MAC/DNS end-to-end) — they are not claimed done.
+> **Current state (2026-12-22):** the r10 build
+> (`kmod-nat46-6.12.122.2026.12.22~9cf26317-r10`) is **installed permanently and validated on
+> hardware** (GL-MT6000, OpenWrt 25.12.7, kernel 6.12.122): staged RAM load from `/tmp`,
+> ~24 min real-traffic soak (PIA/WireGuard, download/HTTPS) with fastpath binding
+> active, `apk add --no-network` + reboot,
+> netifd `config`/`insert`, `/proc` `# fastpath …` line, absolute benchmark (parity with
+> r9's paired benchmark) —
+> no `BUG`/`WARNING`/`Oops`. The earlier r9 build (`~9cf26317-r9` on 25.12.6 / 6.12.112,
+> details below) is historical and uses the **same module sources**. The tree carries the
+> `fix/nat46-robustness` commits `22a3d4e` (review fixes), `5f41cdc` (`/proc` parser) and
+> `f73c375` (staged-test ping retry). Still open are the items in
+> `docs/ROBUSTNESS-TODO.md` (local-destination exclusion, `-EBUSY`/rename, KVM/QEMU,
+> external port-forward, long 30–60 min soak with bind/unbind, controlled RPS variation,
+> ICMPv6 errors, fragments, IPv6-on-LAN, DNAT/MAC/DNS end-to-end) — not claimed done.
+
+**Note 2026-12-22 (25.12.7 / 6.12.122 rebuild):** no upstream merge or source change —
+the same merged tree (`14efd84` + merges + `fix/nat46-robustness`, snapshot `9cf26317`)
+was simply rebuilt with the OpenWrt 25.12.7 SDK against kernel 6.12.122 (`PKG_RELEASE:=10`,
+r10; `netns_immutable` already handled by the `#if` in `nat46-netdev.c`, 71/71 symbols with
+identical CRCs). Artefacts/hashes: `docs/BUILD.md`; validation and benchmark:
+`docs/BENCHMARKS.md` (6.94 ± 0.17 core-s/GB wire @ 965.41 ± 4.07 Mbps, parity with r9).
 
 Merge of upstream/master into this fork, merge commit
 `b750caab3a2d2d330917cf257ba5a2ae89c94ee2` (2026-12-13), followed by the
@@ -34,7 +46,8 @@ reintroduced, and `nat46-core.h` declares no dead prototypes):
 Build verified 2026-12-14 (SDK, kernel 6.12.112, `-Wall -Werror`): exit 0,
 `vermagic: 6.12.112 SMP mod_unload aarch64`; `tests/*.py` pass. Since then the
 robustness fixes were committed (`22a3d4e`, `5f41cdc`, `f73c375`) and the resulting
-r9 build was installed and validated on hardware on 2026-12-22 (see the state note
+r9 build was installed and validated on hardware on 2026-12-22 (historical 25.12.6 /
+6.12.112; superseded the same day by r10 on 25.12.7 / 6.12.122 — see the state note
 at the top and `docs/BUILD.md` §3–§4 for the pin/MODE=local note).
 
 Disposition of all 27 upstream commits (`04923c5..bcbd3e3`, chronological):
@@ -93,10 +106,11 @@ Notable points where the merged tree differs from a plain cherry-pick:
 
 `netns_immutable` exists only from 6.12.114 (stable backport) / 6.15 (mainline).
 The merged gating (`bff2c2a`) takes `netns_local` for `< 6.12.114` and
-6.13–6.14, so on the target kernel **6.12.112** the `netns_local` branch is
-compiled — no ungated `netns_immutable` in the build.
+6.13–6.14, so on 6.12.112 (historical r9) the `netns_local` branch was compiled, while
+on the current target kernel **6.12.122** (r10) the `netns_immutable` branch is compiled
+— no ungated `netns_immutable` in either build.
 
-## Build verification (current r9, 2026-12-22)
+## Build verification (historical r9 on 25.12.6 / 6.12.112, 2026-12-22)
 
 SDK build (see `docs/BUILD.md`): exit 0, no warnings beyond the known
 `STAGING_DIR` notice. The installed apk was built with `MODE=local` from the tree
@@ -106,7 +120,7 @@ empty tracked `test-harness/test-data/captured/.keep`); `f73c375…` changes onl
 
 | Artifact | Size | SHA256 |
 |---|---|---|
-| `nat46.ko` (stripped, r9, installed) | 65728 | `0cc76e02f09c519ec796e87b051392f5c4b1c7be4d48eb98d2ca38f71d0f6167` |
+| `nat46.ko` (stripped, r9, historical 25.12.6 install) | 65728 | `0cc76e02f09c519ec796e87b051392f5c4b1c7be4d48eb98d2ca38f71d0f6167` |
 | `nat46.unstripped.ko` (r9) | 399896 | `17d6d62775f42e2ea971d68474799c78752dd01f1f141f832fcd05114de33d42` |
 | `kmod-nat46-6.12.112.2026.12.22~9cf26317-r9.apk` | 25252 | `fb4d26db424f768d3ac8f386a20fa00d214154635033478115331f3cebeb1e75` |
 
@@ -135,7 +149,8 @@ delete the file afterwards — the module stays in RAM and the persistent file i
 * Verified (historical, pre-merge build, 2026-12-13 — not the current state): build +
   static checks + userspace models, a 20 min soak on the GL-MT6000 with repeated
   module swaps/binding cycles (0 warnings) and a paired A/B against the pre-merge
-  build (parity). Current state is the r9 live validation at the top of this file.
+  build (parity). Current state is the r10 live validation noted at the top of this file
+  (same sources, rebuilt for 25.12.7 / 6.12.122).
   The longer robustness suite
   (30-60 min soak, ICMPv6 error translation, fragments, external port-forward)
   is still open (`docs/ROBUSTNESS-TODO.md`).
@@ -143,7 +158,7 @@ delete the file afterwards — the module stays in RAM and the persistent file i
   errors, DS byte copied v6→v4 unless `ip_tos_ignore=1`, `/proc` writes need
   `CAP_NET_ADMIN`.
 * **Robustness branch (`fix/nat46-robustness`, commits `22a3d4e`/`5f41cdc`/`f73c375`,
-  installed as r9 and validated live 2026-12-22 for the paths exercised):** kernel fixes
+  installed as r9 and r10 and validated live 2026-12-22 for the paths exercised):** kernel fixes
   (IPv4 header linearisation, stale `CHECKSUM_COMPLETE` drop, `0 -> 0xffff`
   normalisation, stricter GSO eligibility, fastpath local-destination exclusion,
   binding re-validation/`-EBUSY`/rename handling, `/proc` error propagation and
