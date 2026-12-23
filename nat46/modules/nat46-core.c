@@ -1186,10 +1186,19 @@ static void nat46_fixup_icmp6_pkt_toobig(nat46_instance_t *nat46, struct ipv6hdr
   int len = ntohs(ip6h->payload_len)-sizeof(*icmp6h);
   u16 *pmtu = ((u16 *)icmp6h) + 3; /* IPv4-compatible MTU value is 16 bit */
   u16 old_csum = icmp6h->icmp6_cksum;
+  const struct ipv6hdr *inner_ip6h = (const struct ipv6hdr *)(icmp6h + 1);
+  unsigned int mtu_delta = IPV6V4HDRDELTA;
 
-  if (ntohs(*pmtu) > IPV6V4HDRDELTA) {
-    icmp6h->icmp6_cksum = csum16_upd(old_csum, *pmtu, htons(ntohs(*pmtu) - IPV6V4HDRDELTA));
-    *pmtu = htons(ntohs(*pmtu) - IPV6V4HDRDELTA);
+  if (len >= IPV6HDRSIZE + IPV6FRAGHDRSIZE &&
+      inner_ip6h->nexthdr == NEXTHDR_FRAGMENT &&
+      ntohs(inner_ip6h->payload_len) >= IPV6FRAGHDRSIZE)
+    mtu_delta += IPV6FRAGHDRSIZE;
+
+  if (ntohs(*pmtu) > mtu_delta) {
+    u16 new_mtu = htons(ntohs(*pmtu) - mtu_delta);
+
+    icmp6h->icmp6_cksum = csum16_upd(old_csum, *pmtu, new_mtu);
+    *pmtu = new_mtu;
   }
 
   len = xlate_payload6_to4(nat46, (icmp6h + 1), get_next_header_ptr6((icmp6h + 1), len), len, &icmp6h->icmp6_cksum, ptailTruncSize);
